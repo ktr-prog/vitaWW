@@ -556,6 +556,7 @@ int render_check_gpu2d(void) {
     return 1;
 }
 
+extern unsigned long long gPreNs[4];   // (gpu2d.c: the prepass's parts)
 static uint64_t sHblankNs;   // of the 2D prepass: the hblank IRQ replay (game code), vs. the per-line snapshots
 static void render_hblank(int line, void *context) {
     (void)context;
@@ -1076,10 +1077,13 @@ static void render_frame_mt(void) {
                     sWWorstUploads, sWWorstBands, sWWorstWait2d, sWWorstPresent, sWWorstSwap);
             sWWorst = 0;
             fprintf(stderr, "game thread hand-off split (avg/frame): wait for render thread %llu us, VRAM snapshot %llu us,"
-                    " 2d prepass %llu us (of which hblank IRQs %llu us), geometry commit (incl. wait for GX worker) %llu us\n",
+                    " 2d prepass %llu us (of which hblank IRQs %llu us; VRAM map %llu us, prepass %llu us: line loop %llu us,"
+                    " the lines' snapshots and checks before the IRQ ~%llu us), geometry commit (incl. wait for GX worker) %llu us\n",
                     (unsigned long long)(sHoWaitRtNs / 60000), (unsigned long long)(sHoSnapNs / 60000),
                     (unsigned long long)(sRender2dNs / 60000), (unsigned long long)(sHblankNs / 60000),
+                    gPreNs[0] / 60000, gPreNs[1] / 60000, gPreNs[2] / 60000, gPreNs[3] / 60000,
                     (unsigned long long)(sHoCommitNs / 60000));
+            memset(gPreNs, 0, sizeof gPreNs);
             sHoWaitRtNs = sHoSnapNs = sHoCommitNs = sHblankNs = 0;
         }
         sRenderSkipped = 0;

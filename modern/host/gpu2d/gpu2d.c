@@ -1793,6 +1793,9 @@ static int sSubDirty = 1;
 unsigned gSubFrames, gSubDraws;   // (render.c's log) frames with a sub-screen picture, and how many redrew it
 unsigned long long gSubCheckNs;   // the time the check above took
 
+// (render.c's log) the 2D prepass's parts, ns: map_vram, the prepass, its line loop, engine B's part of the line loop
+// (timed on every 8th line, x8)
+unsigned long long gPreNs[4];
 static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
     Engine *e = &sEngine[0];
 
@@ -1840,11 +1843,16 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
     const int overlayBand = sOverlayOn;
     const int skyBand = sSkyOn;
     const int bSnap = overlayBand || skyBand;   // engine B's per-line snapshots are taken (its own bands draw it)
+    static int sPalValidB;   // the snapshots hold the frame before's sky palettes (else: every line compared whole)
+    const int bAllPal = bAll || !sPalValidB;
+    sPalValidB = skyBand;
     Engine *se = mirrorBand ? &sEngine[1] : e;   // the engine the bands draw
     sIrisSnap = gHostIrisRadius;
     for (int b = 0; b <= s2dNB; b++) sMtBnd[b] = b * SCREEN_H / s2dNB;
     int bi = 0;
+    const uint64_t tLoop = host_plat_time_ns();
     for (int line = 0; line < SCREEN_H; line++) {
+        const uint64_t tB = (line & 7) == 0 ? host_plat_time_ns() : 0;
         while (bi < s2dNB && line == sMtBnd[bi]) {
             Snap2d *s = &sMtW[bi].snap;
             s->refX[0] = se->refX[0]; s->refX[1] = se->refX[1]; s->refY[0] = se->refY[0]; s->refY[1] = se->refY[1];
@@ -1871,9 +1879,21 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
             memcpy(s2dRegSnapB[line], sEngine[1].regs, REG_SIZE);
             u8 *sn = s2dPalSnapB[line];
             const u8 *lv = sEngine[1].palette;
-            if (memcmp(sn + 2, lv + 2, 0x400 - 2)) memcpy(sn, lv, 0x400), sPalDiffB[line] = 1;
-            else if (sn[0] != lv[0] || sn[1] != lv[1]) sn[0] = lv[0], sn[1] = lv[1], sPalDiffB[line] = 1;
-            else sPalDiffB[line] = 0;
+            // The sky's hblank changes colour 0 only, line by line: colour 0 every line; the rest compared whole on
+            // line 0 (a change there - the game's, at the frame's start - copies it into every line's snapshot) and
+            // on 8 lines a frame in turn (so nothing else can stay wrong: within 24 frames). The menus: every line
+            // whole. (Comparing each line's 1 KB was ~3 ms of the game thread on the Vita.)
+            static int palAll, palTurn;
+            int whole1 = !skyBand || line == 0 || (line >> 3) % 24 == palTurn % 24 || bAllPal;
+            sPalDiffB[line] = 0;
+            if (sn[0] != lv[0] || sn[1] != lv[1]) sn[0] = lv[0], sn[1] = lv[1], sPalDiffB[line] = 1;
+            if (whole1 && memcmp(sn, lv, 0x400)) {
+                memcpy(sn, lv, 0x400), sPalDiffB[line] = 1;
+                if (skyBand && line == 0) palAll = 1;
+            } else if (palAll && line) {
+                memcpy(sn + 2, s2dPalSnapB[0] + 2, 0x400 - 2), sPalDiffB[line] = 1;
+            }
+            if (line == SCREEN_H - 1) palAll = 0, palTurn++;
             if (skyBand) s2dRegSnapB[line][REG_MASTER_BRIGHT] = s2dRegSnapB[line][REG_MASTER_BRIGHT + 1] = 0;
         }
         if (whole) {   // this line's inputs against last frame's: redraw it when they differ
@@ -1899,6 +1919,7 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
             if (line == 0) { e1->objMosaicLine = 0; e1->objMosaicCount = 0; }
             obj_mosaic_y(e1, line);
         }
+        if (tB) gPreNs[3] += (host_plat_time_ns() - tB) * 8;   // (engine A's snapshot too: the line's work before the IRQ)
         if (sLogoOn) {   // what the hblank IRQs leave in engine B's registers, line by line
             subLines = sub_regs_hash(&sEngine[1], 0, mix32(subLines, (u32)line));
         }
@@ -1923,6 +1944,7 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
         if (in->hblank) in->hblank(line, in->hblankContext);
         for (int n = 0; n < 2; n++) ref_advance(&sEngine[n], line);
     }
+    gPreNs[2] += host_plat_time_ns() - tLoop;
     if (sLogoOn) {   // hblank-set registers changed while the frame start did not: redraw next frame
         sSubDirty = subLines != sSubLines;
         sSubLines = subLines;
@@ -2184,7 +2206,9 @@ void gpu2d_render_finish(void) {
 
 // Returns 1 if it rendered engine 0's lines multi-threaded; 0 to fall back to the sequential loop.
 static int render_engine0_mt(const Gpu2dFrameInput *in) {
+    const uint64_t tPre = host_plat_time_ns();
     render_engine0_mt_prepass(in);
+    gPreNs[1] += host_plat_time_ns() - tPre;
     if (sDeferBands) { sMtPending = 1; return 1; }   // worker will run the bands + tail via gpu2d_render_finish()
     render_engine0_mt_bands(NULL);
     return 1;
@@ -2353,7 +2377,9 @@ void gpu2d_render_frame(const Gpu2dFrameInput *in) {
     }
     sA3dPrev = sA3dNow;
     sA3dNow = 0;
+    const uint64_t tMap = host_plat_time_ns();
     map_vram(in);
+    gPreNs[0] += host_plat_time_ns() - tMap;
     if (sGpu) {
         gpu_tables(in);
         sGpuFrame.palettes = sPalettes[0];

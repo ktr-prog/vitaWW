@@ -235,7 +235,7 @@ static GLuint cached_program(const char *vsrc, const char *fsrc, const char *nam
 // The compose's fixed uniforms (any of the compose programs).
 // The 3D is drawn at the DS's own resolution, the canvas's (vita_gl3d.c FBO_W x FBO_H): the canvas carries the 3D's
 // pixels itself (uNative: none marked as the 3D's), and the present is the canvas enlarged - with the sky under it.
-enum { NATIVE_3D = 1 };
+enum { NATIVE_3D = 0 };   // (off: the 3D at the screen's resolution - vita_gl3d.c FBO_W)
 static void gc_static_uniforms(GLuint prog) {
     glUseProgram(prog);
     glUniform1f(glGetUniformLocation(prog, "uNative"), NATIVE_3D ? 1.0f : 0.0f);
@@ -307,8 +307,8 @@ static const char kCopyFragmentCg[] =
 static const char kNearFragmentCg[] =
     "float4 main(float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform float4 uSz) : COLOR {\n"
     "  return tex2D(uTex, (floor(vTex * uSz.xy) + 0.5) * uSz.zw); }\n";
-// The sky (present_sky): over the 3D where the 3D has no pixel - its alpha 0 in the compose's 5 bits (below 4 / 255,
-// the compose's qa < 0.5: a translucent 3D pixel, the sea's, stays the 3D's) - the sky texel there.
+// The sky (present_sky): over the 3D where the 3D has no pixel - its alpha 0 in the compose's 5 bits (below 8 / 255,
+// the compose's qa < 0.5, as the compose marks the sky: a translucent 3D pixel, the sea's, stays the 3D's).
 static const char kSkyVertexCg[] =
     "void main(float2 aPos, float2 aTex, float2 aSky, out float4 oPos : POSITION, out float2 vTex : TEXCOORD0,\n"
     "          out float2 vSky : TEXCOORD1) {\n"
@@ -316,7 +316,7 @@ static const char kSkyVertexCg[] =
 static const char kKeyFragmentCg[] =
     "float4 main(float2 vTex : TEXCOORD0, float2 vSky : TEXCOORD1, uniform sampler2D uTex, uniform sampler2D uSky) : COLOR {\n"
     "  float4 c = tex2D(uTex, vTex);\n"
-    "  if (c.a > 3.5 / 255.0) discard;\n"
+    "  if (c.a > 7.5 / 255.0) discard;\n"
     "  return tex2D(uSky, vSky); }\n";
 static const char kFillVertexCg[] =
     "void main(float2 aPos, float4 aCol, out float4 oPos : POSITION, out float4 vCol : COLOR) {\n"
@@ -817,6 +817,7 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
         int ofs;
         const int on = gpu2d_gc_sky(&sp, &ofs);
         static GLuint skyTex[2];
+        static uint32_t *skyMem[2];   // (their texel memory: rows copied straight in, as the bands' layers - no upload)
         static unsigned char pend[2][GPU2D_SKY_H];
         static int cur;
         glActiveTexture(GL_TEXTURE0 + 11);
@@ -829,6 +830,7 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                skyMem[i] = (uint32_t *)vglGetTexDataPointer(GL_TEXTURE_2D);
             }
             memset(pend, 0, sizeof pend);
         }
@@ -843,7 +845,10 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
                 if (!pend[cur][y]) { y++; continue; }
                 int e = y;
                 while (e < GPU2D_SKY_H && pend[cur][e]) e++;
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, GPU2D_SKY_W, e - y, GL_RGBA, GL_UNSIGNED_BYTE, sp + y * GPU2D_SKY_W);
+                if (skyMem[cur])
+                    memcpy(skyMem[cur] + y * GPU2D_SKY_W, sp + y * GPU2D_SKY_W, (size_t)(e - y) * GPU2D_SKY_W * 4);
+                else
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, GPU2D_SKY_W, e - y, GL_RGBA, GL_UNSIGNED_BYTE, sp + y * GPU2D_SKY_W);
                 y = e;
             }
             memset(pend[cur], 0, sizeof pend[cur]);

@@ -24,12 +24,13 @@
 
 #define VW 256
 #define VH 192
-// The colour buffers: with the GPU compose the 3D is drawn at the DS's own resolution - the canvas's 339 x 192 (the DS's
-// view widened to the screen's 30:17, vita_gl.c GC_W): no upscaling, the 3D's pixels the DS's, one per canvas pixel;
-// the compose takes it 1:1 and the present enlarges the whole canvas (nearest). The readback path (no GPU compose)
-// draws 256x192 in the corner.
-#define FBO_W 339
-#define FBO_H 192
+// The colour buffers are the Vita's screen size: with the GPU compose the 3D is drawn at 960x544, the whole screen
+// (the DS's view widened to the screen's 30:17, the canvas's GC_W columns), one 3D pixel per screen pixel; the compose takes its
+// DS-resolution sample from it and the present puts the full-resolution picture wherever the 3D shows unchanged
+// (vita_gl.c). The readback path (no GPU compose) draws 256x192 in the corner. (Drawn at the DS's 339x192 and
+// enlarged, its pixels came out 2 or 3 screen pixels wide by turns: crooked fruit, sea edges.)
+#define FBO_W 960
+#define FBO_H 544
 
 static int sEnabled;     // g3w_init called (gpu3d_use_wgpu succeeded)
 static int sReady;       // GL objects created (lazy, after the vitaGL context is up)
@@ -456,7 +457,10 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
+    // Less, as the DS's own test (GBATEK: "less", or "equal" for the decals below): of two polygons at the same depth
+    // the first drawn stays - LEQUAL let the later one win, and where float rounding made coplanar depths differ by a
+    // hair, which one won changed from frame to frame (fruit on the trees, seaweed, flicker).
+    glDepthFunc(GL_LESS);
     // Discard transparent texels so the background shows through, matching the software rasterizer (which does
     // "if (!al) return"): alpha 0 is dropped always, and with DS alpha-test (dispcnt bit 2) anything <= alphaRef.
     // Without this, transparent parts of textured quads (billboards, foliage) fill with the opaque clear colour.
@@ -547,9 +551,10 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         // two, so multiplying is bit-identical to dividing by 16 and then by tw/th; alpha is per polygon.
         const float su = 1.0f / (16.0f * tw), sv = 1.0f / (16.0f * th);
         const u8 a8 = p->translucent ? (u8)(((p->attr >> 16 & 31) * 255 + 15) / 31) : 255;
-        // depth-equal: pulled forward by 2e-5 in NDC depth - far above the float error of two coplanar polygons'
-        // interpolated depths, and (W-buffered, as the town is) a few hundredths of a unit at the usual distances
-        const float zEq = (p->attr & 0x4000) ? 2e-5f : 0.0f;
+        // depth-equal: pulled forward by 1e-4 in NDC depth - far above the float error of two coplanar polygons'
+        // interpolated depths and the depth buffer's steps, and (W-buffered, as the town is) still a small fraction
+        // of a unit at the usual distances
+        const float zEq = (p->attr & 0x4000) ? 1e-4f : 0.0f;   // (2e-5 was within the depth buffer's steps far away)
         for (int i = 0; i < p->nv; i++) {
             const G3VHot *v = p->hv[0] ? p->hv[i] : (const G3VHot *)0;
             G3VHot tmp;
