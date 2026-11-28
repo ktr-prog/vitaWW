@@ -2041,10 +2041,9 @@ static void *band2d_helper(void *arg) {
     int b = (int)(intptr_t)arg;
 #if HOST_VITA
     extern int sceKernelChangeThreadCpuAffinityMask(int, int);
-    // Any of the three cores: the game thread (core 0, a higher priority: it takes its core back at once) leaves
-    // core 0 idle while it waits - for this frame's 2D lines among other things - and cores 1+2 carry the render
-    // thread and the GX worker too (in town they had more work than the two cores' time).
-    sceKernelChangeThreadCpuAffinityMask(0, 0x70000);
+    // cores 1+2: core 0 belongs to the game thread (allowed on core 0 too, the game thread's own work got ~4 ms a
+    // frame slower on the title and the frames late three times as often)
+    sceKernelChangeThreadCpuAffinityMask(0, 0x60000);
 #endif
     unsigned seen = 0;
     for (;;) {

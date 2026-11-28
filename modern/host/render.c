@@ -627,10 +627,9 @@ static void *job2d_main(void *a) {
     (void)a;
 #if HOST_VITA
     extern int sceKernelChangeThreadCpuAffinityMask(int, int);
-    // Any of the three cores: the game thread (core 0, a higher priority: it takes its core back at once) leaves
-    // core 0 idle while it waits - for this frame's 2D lines among other things - and cores 1+2 carry the render
-    // thread and the GX worker too (in town they had more work than the two cores' time).
-    sceKernelChangeThreadCpuAffinityMask(0, 0x70000);
+    // cores 1+2: core 0 belongs to the game thread (allowed on core 0 too, the game thread's own work got ~4 ms a
+    // frame slower on the title and the frames late three times as often)
+    sceKernelChangeThreadCpuAffinityMask(0, 0x60000);
 #endif
     for (;;) {
         pthread_mutex_lock(&s2dJobMx);
@@ -827,8 +826,7 @@ static void render_frame_sync(void);
 static void render_frame_mt(void) {
 #if HOST_VITA
     {
-        // The game thread gets core 0 (the 2D band threads may use it while it waits: job2d_main); the GX worker and
-        // the render thread share cores 1+2.
+        // The game thread gets core 0 to itself; the GX worker, render thread and 2D band threads share cores 1+2.
         // Done here (after start-up) so library threads created during init keep their default masks.
         static int pinned;
         extern int sceKernelChangeThreadCpuAffinityMask(int, int);

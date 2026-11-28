@@ -374,15 +374,34 @@ static void decal_depth(const G3Polygon *p, const G3RenderState *r, float *zOut)
 // blending its alpha (and colour) by it.
 static int fog_density(const G3RenderState *r, s32 z) {   // z: the depth >> 9 (0..0x7fff); 0..128
     const int shift = r->dispcnt >> 8 & 15;
+    // (the step is 0x400 >> shift, a power of two: shifts, not the A9's software divide, once per vertex)
+    const int lg = 10 - shift;
     const s32 step = shift <= 10 ? 0x400 >> shift : 0, b0 = (s32)r->fogOffset + step;
     s32 d;
     if (z < b0 || !step) d = z < b0 ? r->fogTable[0] : r->fogTable[31];
     else {
-        const s32 n = (z - b0) / step;
+        const s32 n = (z - b0) >> lg;
         if (n >= 31) d = r->fogTable[31];
-        else d = r->fogTable[n] + (r->fogTable[n + 1] - r->fogTable[n]) * ((z - b0) - n * step) / step;
+        else {
+            const s32 v = (r->fogTable[n + 1] - r->fogTable[n]) * ((z - b0) & (step - 1));
+            d = r->fogTable[n] + (v >= 0 ? v >> lg : -((-v) >> lg));   // (rounded towards 0, as / step)
+        }
     }
     return d >= 127 ? 128 : d < 0 ? 0 : d;
+}
+// The fog's alpha for a vertex (alpha-only fog, the town's): its alpha a (0..255) towards the fog's alpha fa (0..31) by
+// the density at the vertex's depth - in the drawing itself: an opaque pixel's alpha is its vertex alpha (no second
+// pass over the far polygons: that was ~3 ms of the render thread on the title's fly-over)
+static inline u8 fog_alpha(const G3RenderState *r, const s32 *pos, u32 a, u32 fa8) {   // fa8: the fog's alpha, 0..255
+    s32 z;
+    if (r->wbuffer) z = (pos[3] > 0xffffff ? 0xffffff : pos[3] < 0 ? 0 : pos[3]) >> 9;
+    else {
+        const float w = (float)pos[3];
+        float zz = w != 0.0f ? (float)pos[2] / w * 8388608.0f + 8388607.0f : 0.0f;
+        z = (s32)(zz < 0.0f ? 0.0f : zz > 16777215.0f ? 16777215.0f : zz) >> 9;
+    }
+    const u32 d = (u32)fog_density(r, z);
+    return (u8)((fa8 * d + a * (128u - d)) >> 7);
 }
 static void fog_pass(const G3RenderState *r, const int *list, int n, const GLuint *polyTex, float (*bPos)[4],
                      u8 (*bCol8)[4], float (*bUv)[2], u16 *bIdx) {
@@ -626,7 +645,8 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     static int sFogPoly[MAX_POLYGONS];
     static GLuint sFogTex[MAX_POLYGONS];
     int nFog = 0;
-    const int fogOn = (r->dispcnt & 0x80) != 0;
+    const int fogOn = (r->dispcnt & 0x80) != 0, fogAlphaOnly = fogOn && (r->dispcnt & 0x40);
+    const u32 fogFa = ((r->fogColor >> 16 & 31) * 255u + 15u) / 31u;   // (0..255)
     int bn = 0, bi = 0, haveState = 0, curBlend = -1, curTest = -1, curId = -1, curTexOn = -1;
     GLuint curTex = 0;
     // The arrays are the same every draw: given once (vitaGL marks the vertex program's inputs to be set up again
@@ -686,7 +706,8 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         // opaque texels are opaque pixels to the DS, which that rule never stops. (The alpha test runs first: a texel
         // dropped there does not take the pixel.)
         const int id = blend && (p->attr >> 16 & 31) < 31 ? (int)(p->attr >> 24 & 63) : -1;
-        if (fogOn && (p->attr & 0x8000) && nFog < MAX_POLYGONS) sFogTex[nFog] = tex, sFogPoly[nFog++] = k;   // (below)
+        // (colour fog: drawn again over the polygon - fog_pass; the alpha-only fog is in its vertex alpha)
+        if (fogOn && !fogAlphaOnly && (p->attr & 0x8000) && nFog < MAX_POLYGONS) sFogTex[nFog] = tex, sFogPoly[nFog++] = k;
         if (!haveState || tex != curTex || blend != curBlend || atest != curTest || id != curId || full) {
             GL3D_FLUSH();
             if (atest != curTest) { if (atest) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST); curTest = atest; }
@@ -721,6 +742,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         // two, so multiplying is bit-identical to dividing by 16 and then by tw/th; alpha is per polygon.
         const float su = 1.0f / (16.0f * tw), sv = 1.0f / (16.0f * th);
         const u8 a8 = p->translucent ? (u8)(((p->attr >> 16 & 31) * 255 + 15) / 31) : 255;
+        const int fogA = fogAlphaOnly && (p->attr & 0x8000);   // (the fog in the vertex alpha: fog_alpha)
         float zd[8];
         if (p->attr & 0x4000) decal_depth(p, r, zd);   // (decals: 0x200 of w nearer - decal_depth)
         for (int i = 0; i < p->nv; i++) {
@@ -738,7 +760,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
             bPos[o][0] = (float)v->pos[0]; bPos[o][1] = (float)v->pos[1]; bPos[o][2] = (p->attr & 0x4000) ? zd[i] : (float)v->pos[2];
             bPos[o][3] = (float)v->pos[3];
             bCol8[o][0] = sCol8[(v->color[0] >> 3) & 63]; bCol8[o][1] = sCol8[(v->color[1] >> 3) & 63];
-            bCol8[o][2] = sCol8[(v->color[2] >> 3) & 63]; bCol8[o][3] = a8;
+            bCol8[o][2] = sCol8[(v->color[2] >> 3) & 63]; bCol8[o][3] = fogA ? fog_alpha(r, v->pos, a8, fogFa) : a8;
             bUv[o][0] = (float)v->tex[0] * su;
             bUv[o][1] = (float)v->tex[1] * sv;
         }
