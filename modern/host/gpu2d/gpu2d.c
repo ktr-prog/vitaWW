@@ -1989,7 +1989,9 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
         sBValid = 1;
         gSubDraws += bLines != 0;
     }
-    if ((sLogoOn && subDraw) || bLines) sLogoGen++;   // (the title logo's lines above, the bands' dirty lines)
+    // (the title logo's lines above, the bands' dirty lines of engine B's picture - the sky's go to its own texture,
+    // not sLogo: counted, they made the present work the logo's tiles out again every frame on the title, ~1-2 ms)
+    if ((sLogoOn && subDraw) || (bLines && !sSkyOn)) sLogoGen++;
     if (mirrorBand) sMirrorReady = 1;   // (the bands fill sLogo before this frame's present, on the render thread)
     if (!sOverlayOn) sOvlReady = 0;
     if (overlayBand) sOvlReady = 1;

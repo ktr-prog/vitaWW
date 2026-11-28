@@ -392,6 +392,26 @@ static int fog_density(const G3RenderState *r, s32 z) {   // z: the depth >> 9 (
 // The fog's alpha for a vertex (alpha-only fog, the town's): its alpha a (0..255) towards the fog's alpha fa (0..31) by
 // the density at the vertex's depth - in the drawing itself: an opaque pixel's alpha is its vertex alpha (no second
 // pass over the far polygons: that was ~3 ms of the render thread on the title's fly-over)
+// The density by depth (z >> 9), as a table over the fog's range only (32 steps of 0x400 >> shift from the offset; in
+// front of it table entry 0, beyond it entry 31), filled again only when the fog's settings change (the offset moves
+// with the time of day): a lookup per vertex instead of fog_density's branches.
+static u8 sFogLut[32 * 0x400];
+static s32 sFogB0, sFogSpan;
+static u8 sFogNear, sFogFar;
+static void fog_lut_update(const G3RenderState *r) {
+    static u32 key[10];
+    u32 k[10] = {r->dispcnt >> 8 & 15, r->fogOffset, 0};
+    memcpy(&k[2], r->fogTable, 32);
+    if (!memcmp(k, key, sizeof k)) return;
+    memcpy(key, k, sizeof key);
+    const int shift = r->dispcnt >> 8 & 15;
+    const s32 step = shift <= 10 ? 0x400 >> shift : 0;
+    sFogB0 = (s32)r->fogOffset + step;
+    sFogSpan = 31 * step;
+    sFogNear = (u8)fog_density(r, sFogB0 - 1 < 0 ? 0 : sFogB0 - 1);
+    sFogFar = (u8)fog_density(r, sFogB0 + sFogSpan);
+    for (s32 i = 0; i < sFogSpan; i++) sFogLut[i] = (u8)fog_density(r, sFogB0 + i);
+}
 static inline u8 fog_alpha(const G3RenderState *r, const s32 *pos, u32 a, u32 fa8) {   // fa8: the fog's alpha, 0..255
     s32 z;
     if (r->wbuffer) z = (pos[3] > 0xffffff ? 0xffffff : pos[3] < 0 ? 0 : pos[3]) >> 9;
@@ -400,7 +420,8 @@ static inline u8 fog_alpha(const G3RenderState *r, const s32 *pos, u32 a, u32 fa
         float zz = w != 0.0f ? (float)pos[2] / w * 8388608.0f + 8388607.0f : 0.0f;
         z = (s32)(zz < 0.0f ? 0.0f : zz > 16777215.0f ? 16777215.0f : zz) >> 9;
     }
-    const u32 d = (u32)fog_density(r, z);
+    const s32 zi = z - sFogB0;
+    const u32 d = zi < 0 ? sFogNear : zi >= sFogSpan ? sFogFar : sFogLut[zi];
     return (u8)((fa8 * d + a * (128u - d)) >> 7);
 }
 static void fog_pass(const G3RenderState *r, const int *list, int n, const GLuint *polyTex, float (*bPos)[4],
@@ -647,6 +668,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     int nFog = 0;
     const int fogOn = (r->dispcnt & 0x80) != 0, fogAlphaOnly = fogOn && (r->dispcnt & 0x40);
     const u32 fogFa = ((r->fogColor >> 16 & 31) * 255u + 15u) / 31u;   // (0..255)
+    if (fogAlphaOnly) fog_lut_update(r);
     int bn = 0, bi = 0, haveState = 0, curBlend = -1, curTest = -1, curId = -1, curTexOn = -1;
     GLuint curTex = 0;
     // The arrays are the same every draw: given once (vitaGL marks the vertex program's inputs to be set up again
