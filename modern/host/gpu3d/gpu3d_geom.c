@@ -435,7 +435,7 @@ static void lighting(void) {
     }
     s32 n9[3] = {n[0] >> 3, n[1] >> 3, n[2] >> 3};
     s32 c[3] = {sEmission[0] << 14, sEmission[1] << 14, sEmission[2] << 14};
-    g3_feature(F_LIGHT);
+    if (sFeaturesOn) g3_feature(F_LIGHT);
     if (sLightCoefDirty) {
         for (int l = 0; l < 4; l++)
             for (int k = 0; k < 3; k++) {
@@ -1072,22 +1072,42 @@ static void box_test(const u32 *p) {
 
 // Lit-colour cache: lighting() is a pure function of the raw normal, the vector matrix, the light/material state
 // and the polygon's light-enable bits. Models repeat normals a lot (flat ground, faceted meshes), so remember the
-// colour per raw normal until any of those inputs change (sLitGen bump) - same result, no recompute.
-typedef struct { u32 key, gen; u8 col[3], attr; } LitEnt;
-static LitEnt sLitCache[256];
-static u32 sLitGen = 1;
+// colour per raw normal and lighting state. The state is a 64-bit hash of every input lighting() reads besides the
+// normal, worked out again after anything that may change it (sLitGen bump) - so the game going back to a material
+// or a rotation it used before (the title's trees: leaves, trunk, fruit, model after model) finds its colours
+// again, where a generation counter threw everything away at each change (~55% of the normals lit from scratch).
+typedef struct { u64 state; u32 key; u8 col[3], attr; } LitEnt;
+enum { LIT_N = 4096 };
+static LitEnt sLitCache[LIT_N];
+static u32 sLitGen = 1, sLitGenSeen;
+static u64 sLitState;
+static u64 lit_state(void) {
+    u64 h = 1469598103934665603ull;
+#define LH(x) (h = (h ^ (u64)(u32)(x)) * 1099511628211ull)
+    for (int k = 0; k < 3; k++) { LH(sDiffuse[k]); LH(sAmbient[k]); LH(sSpecular[k]); LH(sEmission[k]); }
+    LH(sShininessOn);
+    for (int l = 0; l < 4; l++)
+        for (int k = 0; k < 3; k++) { LH(sLightColor[l][k]); LH(sLightDir[l][k]); }
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 3; k++) LH(gVecM->m[r * 4 + k]);
+    if (sShininessOn)
+        for (int i = 0; i < 128; i += 4) LH(sShininess[i] | sShininess[i + 1] << 8 | sShininess[i + 2] << 16 | sShininess[i + 3] << 24);
+#undef LH
+    return h;
+}
 static void lit_cached(u32 raw) {
     if (sFeaturesOn > 1) { lighting(); return; }
-    u32 h = (raw ^ raw >> 10 ^ raw >> 20) & 255;
+    if (sLitGen != sLitGenSeen) { sLitState = lit_state(); sLitGenSeen = sLitGen; }
+    const u32 h = (u32)((raw ^ (u32)sLitState ^ (u32)(sLitState >> 32)) * 0x9e3779b1u) >> 20;
     LitEnt *c = &sLitCache[h];
     u8 attr = (u8)(sCurPolyAttr & 15);
-    if (c->gen == sLitGen && c->key == raw && c->attr == attr) {
+    if (c->state == sLitState && c->key == raw && c->attr == attr) {
         sVtxColor[0] = c->col[0]; sVtxColor[1] = c->col[1]; sVtxColor[2] = c->col[2];
         sCurLightRec = -1;
         return;
     }
     lighting();
-    c->gen = sLitGen; c->key = raw; c->attr = attr;
+    c->state = sLitState; c->key = raw; c->attr = attr;
     c->col[0] = sVtxColor[0]; c->col[1] = sVtxColor[1]; c->col[2] = sVtxColor[2];
 }
 
@@ -1103,6 +1123,72 @@ void gpu3d_debug_history(void) {
     }
     fprintf(stderr, "\n");
 }
+// The light and material commands (0x30-0x34). The game sends its lights and materials again with every model -
+// in the title's fly-over ~2400 light commands a frame, nearly all with the values already set - and each of them
+// used to empty the lit-colour cache (lit_cached), so ~2/3 of the normals were lit again from scratch. Now only a
+// command that changes the lighting state does (a light's direction: as transformed by the vector matrix).
+static u32 sLitLast[4][4], sLitLastShin[32];   // (0x30, 0x31, 0x33 per light: the last parameter; 0x34)
+static int sLitLastHave;   // (0: none seen since the start or a reset - any value is new)
+static void light_cmd(u8 cmd, const u32 *p) {
+    if (!sLitLastHave) { memset(sLitLast, 0xff, sizeof sLitLast); memset(sLitLastShin, 0xff, sizeof sLitLastShin); sLitLastHave = 1; }
+    switch (cmd) {
+    case 0x32: {
+        const int l = p[0] >> 30;
+        s16 before[3];
+        memcpy(before, sLightDir[l], sizeof before);
+        light_vector(p[0]);
+        if (memcmp(before, sLightDir[l], sizeof before)) sLitGen++;
+        return;
+    }
+    case 0x34:
+        if (memcmp(sLitLastShin, p, sizeof sLitLastShin)) { memcpy(sLitLastShin, p, sizeof sLitLastShin); sLitGen++; }
+        break;
+    default: {
+        u32 *lp = &sLitLast[cmd - 0x30][cmd == 0x33 ? p[0] >> 30 : 0];
+        if (*lp != p[0]) { *lp = p[0]; sLitGen++; }
+        break;
+    }
+    }
+    // (the state itself is always set: anything else that changed it - a reset - is put right by the command)
+    switch (cmd) {
+    case 0x30:
+        sDiffuse[0] = p[0] & 31;
+        sDiffuse[1] = p[0] >> 5 & 31;
+        sDiffuse[2] = p[0] >> 10 & 31;
+        sAmbient[0] = p[0] >> 16 & 31;
+        sAmbient[1] = p[0] >> 21 & 31;
+        sAmbient[2] = p[0] >> 26 & 31;
+        sLightCoefDirty = 1;
+        if (p[0] & 0x8000) {
+            for (int i = 0; i < 3; i++) sVtxColor[i] = sDiffuse[i];
+            sCurLightRec = -1;
+        }
+        break;
+    case 0x31:
+        sSpecular[0] = p[0] & 31;
+        sSpecular[1] = p[0] >> 5 & 31;
+        sSpecular[2] = p[0] >> 10 & 31;
+        sLightCoefDirty = 1;
+        sEmission[0] = p[0] >> 16 & 31;
+        sEmission[1] = p[0] >> 21 & 31;
+        sEmission[2] = p[0] >> 26 & 31;
+        sShininessOn = p[0] >> 15 & 1;
+        break;
+    case 0x33: {
+        int l = p[0] >> 30;
+        sLightColor[l][0] = p[0] & 31;
+        sLightColor[l][1] = p[0] >> 5 & 31;
+        sLightColor[l][2] = p[0] >> 10 & 31;
+        sLightCoefDirty = 1;
+        break;
+    }
+    case 0x34:
+        for (int i = 0; i < 32; i++)
+            for (int k = 0; k < 4; k++) sShininess[i * 4 + k] = (u8)(p[i] >> (8 * k));
+        break;
+    default: break;
+    }
+}
 static long sCmdLog = -2;   // ACWW_GPU3D_CMDLOG=<frame> (read at the first command)
 static void execute(u8 cmd, const u32 *p) {
     if (sCmdLog != -1) {
@@ -1112,7 +1198,8 @@ static void execute(u8 cmd, const u32 *p) {
     g3_feature(F_CMD + (cmd & 0x7f));
     // Lighting inputs changed. With the GX worker, matrix commands run on the game thread and the worker sees the
     // vector matrix only through its 0xf1 snapshot (which bumps there): the counter stays single-writer.
-    if ((cmd >= 0x30 && cmd <= 0x34) || (!sMT && cmd >= 0x10 && cmd <= 0x1c)) sLitGen++;
+    if (!sMT && cmd >= 0x10 && cmd <= 0x1c) sLitGen++;
+    if (cmd >= 0x30 && cmd <= 0x34) { light_cmd(cmd, p); return; }   // (the lighting state: light_cmd)
     Mtx a;
     switch (cmd) {
     case 0x10: sMtxMode = p[0] & 3; break;
@@ -1213,42 +1300,6 @@ static void execute(u8 cmd, const u32 *p) {
     case 0x29: sPolyAttr = p[0]; break;
     case 0x2a: sTexParam = p[0]; g3_feature(F_TEXGEN + (p[0] >> 30)); break;
     case 0x2b: sTexPal = p[0] & 0x1fff; break;
-    case 0x30:
-        sDiffuse[0] = p[0] & 31;
-        sDiffuse[1] = p[0] >> 5 & 31;
-        sDiffuse[2] = p[0] >> 10 & 31;
-        sAmbient[0] = p[0] >> 16 & 31;
-        sAmbient[1] = p[0] >> 21 & 31;
-        sAmbient[2] = p[0] >> 26 & 31;
-        sLightCoefDirty = 1;
-        if (p[0] & 0x8000) {
-            for (int i = 0; i < 3; i++) sVtxColor[i] = sDiffuse[i];
-            sCurLightRec = -1;
-        }
-        break;
-    case 0x31:
-        sSpecular[0] = p[0] & 31;
-        sSpecular[1] = p[0] >> 5 & 31;
-        sSpecular[2] = p[0] >> 10 & 31;
-        sLightCoefDirty = 1;
-        sEmission[0] = p[0] >> 16 & 31;
-        sEmission[1] = p[0] >> 21 & 31;
-        sEmission[2] = p[0] >> 26 & 31;
-        sShininessOn = p[0] >> 15 & 1;
-        break;
-    case 0x32: light_vector(p[0]); break;
-    case 0x33: {
-        int l = p[0] >> 30;
-        sLightColor[l][0] = p[0] & 31;
-        sLightColor[l][1] = p[0] >> 5 & 31;
-        sLightColor[l][2] = p[0] >> 10 & 31;
-        sLightCoefDirty = 1;
-        break;
-    }
-    case 0x34:
-        for (int i = 0; i < 32; i++)
-            for (int k = 0; k < 4; k++) sShininess[i * 4 + k] = (u8)(p[i] >> (8 * k));
-        break;
     case 0x40:
         sPolyType = p[0] & 3;
         sCurPolyAttr = sPolyAttr;
@@ -1375,8 +1426,26 @@ static int do_swap(void);
 // One pass-through command on the worker: the per-vertex commands inline (execute()'s big frame and its
 // diagnostics checks are most of their cost there), anything else through execute(). Same effects as execute().
 static inline __attribute__((always_inline)) void w_cmd(u32 c, const u32 *p) {
-    if (c >= 0x20 && c <= 0x28 && !sFeaturesOn && sCmdLog < 0) {
+    if (c >= 0x20 && c <= 0x41 && !sFeaturesOn && sCmdLog < 0) {
         switch (c) {
+        // (the polygon and lighting commands too: the title sends ~11000 of them a frame, and execute()'s entry -
+        // its diagnostics checks, its matrix on the stack - cost more than they do)
+        case 0x29: sPolyAttr = p[0]; break;
+        case 0x2a: sTexParam = p[0]; break;
+        case 0x2b: sTexPal = p[0] & 0x1fff; break;
+        case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: light_cmd((u8)c, p); break;
+        case 0x40:
+            sPolyType = p[0] & 3;
+            sCurPolyAttr = sPolyAttr;
+            sInBegin = 1;
+            sVtxInPoly = 0;
+            sStripPolys = 0;
+            sStripValid = 0;
+            break;
+        case 0x41: break;
+        default:
+            if (c > 0x28) { execute((u8)c, p); return; }
+            break;
         case 0x21:   // NORMAL: as execute() (lighting through the per-normal cache)
             sNormal[0] = sx10(p[0]);
             sNormal[1] = sx10(p[0] >> 10);
@@ -1476,7 +1545,10 @@ static void *mt_worker(void *arg) {
             }
             switch (c) {
             case 0xf0: gpu3d_write16_now(p[0], (u16)p[1]); break;
-            case 0xf1: memcpy(wClip.m, p, sizeof wClip.m); memcpy(wVec.m, p + 16, sizeof wVec.m); sLitGen++; break;
+            case 0xf1:   // (the lit-colour cache depends on the vector matrix only: emptied when that changes)
+                memcpy(wClip.m, p, sizeof wClip.m);
+                if (memcmp(wVec.m, p + 16, sizeof wVec.m)) { memcpy(wVec.m, p + 16, sizeof wVec.m); sLitGen++; }
+                break;
             case 0xf2: memcpy(wTex.m, p, sizeof wTex.m); break;
             case 0x71: sVtx[0] = (s16)p[0]; sVtx[1] = (s16)(p[0] >> 16); sVtx[2] = (s16)p[1]; break;   // result: game thread
             default: execute((u8)c, p); break;
@@ -1753,6 +1825,7 @@ void gpu3d_mt_enable(int on, int async) {
     sMtStarted = 1;
     sMtAsync = async;
     gClipM = &wClip; gVecM = &wVec; gTexM = &wTex;
+    sLitGen++;   // (the lit-colour cache: lit with another vector matrix now)
     sMtCvDirty = sMtTexDirty = 1;
     sMT = 1;
     fprintf(stderr, "gpu3d: GX worker thread on (%s commit)\n", async ? "pipelined" : "synchronous");
@@ -1862,6 +1935,7 @@ void gpu3d_reset(void) {
     mtx_identity(&sProj); mtx_identity(&sPos); mtx_identity(&sVec); mtx_identity(&sTex);
     sProjSP = sTexSP = sPosSP = 0;
     sClipDirty = 1;
+    sLitGen++;   // (the lit-colour cache: the vector matrix changed)
     sPipeHead = sPipeN = sFifoHead = sFifoN = 0;
     sPushPopQueued = sTestQueued = 0;
     sFlushPending = 0;
