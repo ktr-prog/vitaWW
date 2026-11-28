@@ -52,6 +52,7 @@ static const char kGcVertexShader[] =
     "uniform vec4 uObjMove;\n" \
     "uniform float uObjShift;\n" \
     "uniform float uSkyOn;\n" \
+    "uniform float uNative;\n" \
     "uniform sampler2D uSky;\n" \
     "uniform float uSkyTop;\n" \
     "float by(float tv) { return floor(tv * 255.0 + 0.5); }\n" \
@@ -109,7 +110,8 @@ static const char kGcVertexShader[] =
        Here the sky texel under the pixel, for the pixels the canvas makes (blended with it); a pixel that is just \
        the sky is marked (alpha 0, as an exact 3D pixel) and the present draws the sky there at the screen's \
        resolution (vita_gl.c present_sky) */ \
-    "  float skyHere = uSkyOn > 0.5 && on3d > 0.5 && bitOf(m, 1.0) > 0.5 ? 1.0 : 0.0;\n" \
+    "  float skyHere = uSkyOn > 0.5 && on3d > 0.5 && bitOf(m, 1.0) > 0.5 &&\n" \
+    "      (y + 0.5) * " GC_SKY_RS " < uSkyTop + 384.0 ? 1.0 : 0.0;\n" \
     "  if (skyHere > 0.5) bd = floor(pSk.rgb * 63.0 + 0.5);\n" \
     /* Fast path: nothing but the 3D (or, where it has no pixel, the backdrop) can show here - no 2D pixel, the \
        line's colour effects leave the 3D and the backdrop as they are (L5.y, gc_line_params), no logo, overlay or \
@@ -138,7 +140,7 @@ static const char kGcVertexShader[] =
     "    vec3 qo = qa > 30.5 ? floor(vec3(by(q.r), by(q.g), by(q.b)) / 4.0) : bd;\n" \
     "    if (mbm > 0.5 && mbm < 1.5 && mbf > 0.5) qo = brighten(qo, mbf, 0.0);\n" \
     "    else if (mbm > 1.5 && mbm < 2.5 && mbf > 0.5) qo = darken(qo, mbf, 15.0);\n" \
-    "    res = vec4((qo * 4.0 + floor(qo / 16.0)) / 255.0, qa > 30.5 || skyHere > 0.5 ? 0.0 : 1.0);\n" \
+    "    res = vec4((qo * 4.0 + floor(qo / 16.0)) / 255.0, (qa > 30.5 && uNative < 0.5) || (qa < 0.5 && skyHere > 0.5) ? 0.0 : 1.0);\n" \
     "  } else {\n" \
     /* (GC_FASTONLY: the compose's first pass - only the fast path's pixels, the rest discarded, and the full \
        compose then drawn only where this pass wrote nothing: the depth test skips the others before shading) */ \
@@ -210,7 +212,7 @@ static const char kGcVertexShader[] =
     "    }\n" \
     "  }\n" \
     "  vec3 o = c1;\n" \
-    "  float pure = l1 < 0.5 && on3d > 0.5 && L3.w == 0.0 ? 1.0 : 0.0;\n" \
+    "  float pure = l1 < 0.5 && on3d > 0.5 && L3.w == 0.0 && uNative < 0.5 ? 1.0 : 0.0;\n" \
     "  float below2nd = bitOf(second, lay2bit(l2));\n" \
     "  float kind = gmod(floor(oa / 4.0), 4.0), oal = floor(oa / 16.0);\n" \
     "  if (l1 > 3.5 && l1 < 4.5 && kind > 0.5 && below2nd > 0.5) {\n" \
@@ -446,9 +448,11 @@ static const char kGcqVertexShaderCg[] =
     "  float qa = floor(by(q.a) / 8.0), b2 = bitOf(L1.y, 32.0);\n" \
     "  vec3 c = floor(vec3(by(q.r), by(q.g), by(q.b)) / 4.0), bd = L3.xyz;\n" \
     "  vec4 sk = " TEX "(uSky, vLg.zw);\n" \
-    "  if (uSkyOn > 0.5) bd = floor(sk.rgb * 63.0 + 0.5);\n" \
+    "  float skyIn = uSkyOn > 0.5 && vLg.w < 193.0 / 194.0 ? 1.0 : 0.0;\n" \
+    "  if (skyIn > 0.5) bd = floor(sk.rgb * 63.0 + 0.5);\n" \
     "  vec3 o = qa > 30.5 ? c : (qa < 0.5 ? bd : (b2 > 0.5 ? blend3d(c, bd, qa) : c));\n" \
-    "  float al = (qa < 0.5 && uSkyOn < 0.5) || (qa > 0.5 && qa < 30.5 && b2 > 0.5) ? 1.0 : 0.0;\n" \
+    "  float m3 = uNative < 0.5 && (qa > 30.5 || (qa > 0.5 && b2 < 0.5)) ? 1.0 : 0.0;\n" \
+    "  float al = m3 > 0.5 || (qa < 0.5 && skyIn > 0.5) ? 0.0 : 1.0;\n" \
     "  if (L2.z > 0.5 && L2.z < 1.5 && L2.w > 0.5) o = brighten(o, L2.w, 0.0);\n" \
     "  else if (L2.z > 1.5 && L2.z < 2.5 && L2.w > 0.5) o = darken(o, L2.w, 15.0);\n" \
     "  vec4 res = vec4((o * 4.0 + floor(o / 16.0)) / 255.0, al);\n"

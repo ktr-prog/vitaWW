@@ -362,7 +362,7 @@ extern "C" s32 gVBlanksPerFrame;
 static const CameraPose kCfLookUp = {0, 4004, 0x17200, 0, 0x2c00, -0x4000};
 // (start, end, ease in, ease out; 60 Hz frames) Going up: faster than City Folk's 150 frames and eased evenly both
 // ends (City Folk eases out over 120 of them: a long slow end); coming back: City Folk's transition 7.
-static const s32 kCfToLookUp[4] = {0, 84, 42, 42}, kCfBack[4] = {0, 30, 5, 20};
+static const s32 kCfToLookUp[4] = {0, 66, 33, 33}, kCfBack[4] = {0, 30, 5, 20};
 extern "C" int gHostLookBtn;     // (frontend) the look-up button is held: the Vita's D-pad up
 extern "C" int gHostLookArmed;   // (to the frontend) the D-pad's up is the camera's now, not a step north
 int gHostLookBtn, gHostLookArmed;

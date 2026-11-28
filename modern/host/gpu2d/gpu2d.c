@@ -847,7 +847,7 @@ static u32 sSkyTex[SKY_TW * SKY_TH];
 static u8 sSkyRows[SKY_TH];    // rows written since the present last took them
 static u8 sSkyValid[SCREEN_H]; // the sky line in sSkyTex is this frame's (else drawn when it is shown)
 static u8 sSkyHave[SCREEN_H];  // the sky line in sSkyTex was drawn since the sky came up (maybe a few frames old)
-enum { SKY_MAXCHG = 40 };
+enum { SKY_MAXCHG = 24 };
 static unsigned sLogoGen;   // counts the frames that wrote sLogo (the present uploads it only then)
 unsigned gpu2d_gc_logo_gen(void) { return sLogoGen; }
 // The rows of sLogo written since the present last took them (it uploads only those): set by whoever writes a row
@@ -1181,11 +1181,11 @@ typedef struct {
     int part, nparts;   // (menu overlay) every band walks all lines and draws every nparts-th changed one from part
 } Band2d;
 static u8 s2dRegSnapB[SCREEN_H][REG_SIZE];   // (Vita) engine B's per-line registers and palettes, for the menu overlay
-// Engine B's per-line palettes, two sets used in turn: a line's palette is compared with the same line's of the
-// frame before (memcmp; hashing each line's 1 KB measured ~0.7 ms of the game thread with the sky's gradient, every
-// line's palette different from the line above's).
-static u8 s2dPalSnapBSet[2][SCREEN_H][0x400];
-static u8 (*s2dPalSnapB)[0x400] = s2dPalSnapBSet[0], (*s2dPalPrevB)[0x400] = s2dPalSnapBSet[1];
+// Engine B's per-line palettes, updated in place: a line's palette is compared with its snapshot of the frame before
+// and copied only when it differs - the sky's hblank changes only colour 0 (the gradient) line by line, the rest
+// of it stays (hashing each line's 1 KB, then copying and comparing it whole, cost the game thread ~1-2 ms).
+static u8 s2dPalSnapB[SCREEN_H][0x400];
+static u8 sPalDiffB[SCREEN_H];
 
 static void ref_advance(Engine *e, int line) {
     for (int i = 0; i < 2; i++) {
@@ -1795,10 +1795,7 @@ unsigned long long gSubCheckNs;   // the time the check above took
 
 static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
     Engine *e = &sEngine[0];
-    {   // (engine B's palette snapshots: this frame's into the other set; the frame before's stays to compare with)
-        u8 (*t)[0x400] = s2dPalSnapB;
-        s2dPalSnapB = s2dPalPrevB, s2dPalPrevB = t;
-    }
+
     // the sub screen's picture: redrawn only when its inputs changed (above)
     int subDraw = 0;
     u32 subLines = 2166136261u;
@@ -1872,14 +1869,18 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
         obj_mosaic_y(e, line);
         if (bSnap) {
             memcpy(s2dRegSnapB[line], sEngine[1].regs, REG_SIZE);
-            memcpy(s2dPalSnapB[line], sEngine[1].palette, 0x400);
+            u8 *sn = s2dPalSnapB[line];
+            const u8 *lv = sEngine[1].palette;
+            if (memcmp(sn + 2, lv + 2, 0x400 - 2)) memcpy(sn, lv, 0x400), sPalDiffB[line] = 1;
+            else if (sn[0] != lv[0] || sn[1] != lv[1]) sn[0] = lv[0], sn[1] = lv[1], sPalDiffB[line] = 1;
+            else sPalDiffB[line] = 0;
             if (skyBand) s2dRegSnapB[line][REG_MASTER_BRIGHT] = s2dRegSnapB[line][REG_MASTER_BRIGHT + 1] = 0;
         }
         if (whole) {   // this line's inputs against last frame's: redraw it when they differ
             static u32 palh;
             int palDiff = 0;
             if (bSnap)   // (engine B's snapshots: against the frame before's, line for line)
-                palDiff = memcmp(s2dPalSnapB[line], s2dPalPrevB[line], 0x400) != 0, palh = 0;
+                palDiff = sPalDiffB[line], palh = 0;
             else {
                 const u8 *pl = s2dPalSnap[line], *pp = line ? s2dPalSnap[line - 1] : NULL;
                 if (!pp || memcmp(pl, pp, 0x400)) {
@@ -1939,7 +1940,7 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
         if (skyBand) {
             // The sky lines shown (from the one at the screen's top row, a line's margin above): a line never drawn
             // since the sky came up is drawn at once, all of them (none ever shows empty: looking up uncovers lines);
-            // a line drawn before that changed, SKY_MAXCHG a frame in turn from where the last frame stopped (the
+            // a line drawn before that changed, SKY_MAXCHG (24) a frame in turn from where the last frame stopped (the
             // clouds scroll every line every frame: all of them each frame was ~19 ms of the bands, looked up), and 4
             // lines a frame in turn whatever changed, so no line can stay wrong (a change the line check misses - the
             // scene's setup during the fade in - is redrawn within 48 frames).
@@ -1975,9 +1976,13 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
     sSkyTopSnap = sSkyTop;
     sLogoReady = sLogoOn && !sLogoFull;
     sPromptSnap = gHostTitlePrompt;
-    sClockSnap = gHostClockDrawn;
-    sClockXSnap = gHostClockX;
-    sClockYSnap = gHostClockY;
+    {   // (the clock's last frames: it can stop drawing a few frames before its sprites leave - keep moving them, from
+        // where it was, for 2 frames more; it showed for a frame at the DS's place before it went)
+        static int hold;
+        if (gHostClockDrawn) hold = 2, sClockXSnap = gHostClockX, sClockYSnap = gHostClockY;
+        else if (hold > 0) hold--;
+        sClockSnap = gHostClockDrawn || hold > 0;
+    }
     gHostClockDrawn = 0;
     // The logo with its copyright line, centred: its finished picture spans x 35..224 (the sign 35..215 plus the
     // (R) mark; the year 72..184, centred on the DS screen's middle) and y 10..188. Fixed offsets, not the box of

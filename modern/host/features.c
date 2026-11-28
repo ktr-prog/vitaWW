@@ -8,9 +8,9 @@ static const struct {
     const char *key, *name;
     int def;   // on when the file does not say
 } kFeatures[FEAT_COUNT] = {
-    [FEAT_FPS] = {"fps", "FPS COUNTER", 0},
+    [FEAT_FPS] = {"fps_counter", "FPS COUNTER", 1},   // (new key, on: the old "fps" off does not carry over)
     [FEAT_NO_RESETTI] = {"no_resetti", "NEVER GET RESETTI", 0},
-    [FEAT_SMOOTH] = {"smooth_pixels", "SMOOTH PIXEL EDGES", 1},
+    [FEAT_SMOOTH] = {"smooth_edges", "SMOOTH PIXEL EDGES", 0},   // (new key, off: no smoothing)
 };
 static int sOn[FEAT_COUNT];
 static char sPath[1024];

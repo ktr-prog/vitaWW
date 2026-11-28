@@ -233,8 +233,12 @@ static GLuint cached_program(const char *vsrc, const char *fsrc, const char *nam
     return prog;
 }
 // The compose's fixed uniforms (any of the compose programs).
+// The 3D is drawn at the DS's own resolution, the canvas's (vita_gl3d.c FBO_W x FBO_H): the canvas carries the 3D's
+// pixels itself (uNative: none marked as the 3D's), and the present is the canvas enlarged - with the sky under it.
+enum { NATIVE_3D = 1 };
 static void gc_static_uniforms(GLuint prog) {
     glUseProgram(prog);
+    glUniform1f(glGetUniformLocation(prog, "uNative"), NATIVE_3D ? 1.0f : 0.0f);
     glUniform1f(glGetUniformLocation(prog, "uW"), (float)GC_W);
     glUniform1f(glGetUniformLocation(prog, "u3dCols"), (float)GC_W);   // the 3D is drawn GC_W wide (vita_gl3d.c)
     // The 3D colour buffer is the screen's 960 columns for the canvas's GC_W (vita_gl3d.c): the compose's sample of
@@ -488,11 +492,43 @@ static void present_final(int has3d, int smooth) {
     else near_quad();
     glDisable(GL_BLEND);
 }
+// (NATIVE_3D) The sky at the screen's resolution, each texel 2 x 2 pixels, line 0's top at screen row top: over the
+// rows its picture covers (the canvas, drawn over it, shows it where it marked the sky: alpha 0).
+static void present_sky_native(int top) {
+    int end = top + 2 * GPU2D_SKY_H;
+    if (end > SCREEN_H) end = SCREEN_H;
+    if (end <= 0) return;
+    const float yb = 1.0f - 2.0f * (float)end / SCREEN_H;
+    const float pos[8] = {-1, yb, 1, yb, -1, 1, 1, 1};
+    const float v0 = (float)(2 - top) / (2.0f * GPU2D_SKY_H), v1 = (float)(end + 2 - top) / (2.0f * GPU2D_SKY_H);
+    const float uv[8] = {0, v1, 1, v1, 0, v0, 1, v0};
+    glDisable(GL_BLEND);
+    glUseProgram(sCopyProg);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, sSkyGlTex);
+    glEnableVertexAttribArray((GLuint)sCopyPos);
+    glEnableVertexAttribArray((GLuint)sCopyTex);
+    glVertexAttribPointer((GLuint)sCopyPos, 2, GL_FLOAT, GL_FALSE, 0, pos);
+    glVertexAttribPointer((GLuint)sCopyTex, 2, GL_FLOAT, GL_FALSE, 0, uv);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)sCopyPos);
+    glDisableVertexAttribArray((GLuint)sCopyTex);
+}
 static void present_draw(const Gpu2dGc *gc, unsigned tex3d, int has3d) {
-    const int smooth = feature_on(FEAT_SMOOTH);   // (the options file / settings screen: smooth_pixels)
+    const int smooth = feature_on(FEAT_SMOOTH);   // (the options file / settings screen: smooth_edges)
     if (smooth) present_pre();   // (first: the offscreen picture, then the screen in one go)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, SCREEN_W, SCREEN_H);
+    if (NATIVE_3D) {   // the canvas has the 3D's pixels: the sky under it where it marked the sky, else the canvas alone
+        const int sky = has3d && sGcU.sky > 0.5f && sSkyGlTex;
+        if (sky) {
+            present_sky_native((int)sGcU.skyTop);
+            present_fades(gc);
+        }
+        present_final(sky, smooth);
+        glUseProgram(0);
+        return;
+    }
     if (has3d) {
         if (sGcU.sky > 0.5f && sKeyProg && sSkyGlTex) present_sky(tex3d, (int)sGcU.skyTop);
         else present_3d(tex3d);
@@ -814,7 +850,7 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
         }
         glBindTexture(GL_TEXTURE_2D, skyTex[cur]);
         // (only with the present's sky: the compose leaves the sky's pixels to it - present_sky)
-        sGcU.sky = on && sKeyProg && sCopyProg && sCopyProg != (GLuint)-1 ? 1.0f : 0.0f;
+        sGcU.sky = on && (NATIVE_3D || sKeyProg) && sCopyProg && sCopyProg != (GLuint)-1 ? 1.0f : 0.0f;
         sGcU.skyTop = (float)ofs;
         sSkyGlTex = skyTex[cur];
         if (sGcU.sky > 0.5f) __atomic_fetch_add(&sSkyFrames, 1, __ATOMIC_RELAXED);
