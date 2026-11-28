@@ -12,6 +12,7 @@ A native PlayStation Vita port of *Animal Crossing: Wild World*, built from the 
 - Pixel-Perfect 2D rendering
 - Camera Controls
 - Adapted to single screen
+- Touch-To-Wave
 
 ## Installing
 
