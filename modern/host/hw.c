@@ -709,6 +709,21 @@ static void dma_run_body(int ch) {
         sGxWrites += n;
         n = 0;
     }
+    // Memory to memory (VRAM, palette, OAM uploads, fills - not the I/O registers or the card): a block copy or
+    // fill instead of the per-word loop with its I/O checks on both sides. Copies only when the two ranges do not
+    // overlap (the DMA copies forwards word by word; memcpy may not).
+    if (n && src != IO1 + 0x10 && !dma_is_io(src) && !dma_is_io(dst) &&
+        !dma_is_io(src + (uintptr_t)n * w - 1) && !dma_is_io(dst + (uintptr_t)n * w - 1) && (dc == 0 || dc == 3)) {
+        const uintptr_t bytes = (uintptr_t)n * w;
+        if (sc == 0 && (src + bytes <= dst || dst + bytes <= src)) {
+            memcpy((void *)dst, (const void *)src, bytes);
+            src += bytes, dst += bytes, n = 0;
+        } else if (sc == 2) {   // a fill: the same word (or halfword) over the whole destination
+            if (w == 4) { const u32 v = *(volatile u32 *)src; u32 *d = (u32 *)dst; for (u32 i = 0; i < n; i++) d[i] = v; }
+            else { const u16 v = *(volatile u16 *)src; u16 *d = (u16 *)dst; for (u32 i = 0; i < n; i++) d[i] = v; }
+            dst += bytes, n = 0;
+        }
+    }
     for (u32 i = 0; i < n; i++) {
         u32 v;
         if (src == IO1 + 0x10) v = card_read_data();

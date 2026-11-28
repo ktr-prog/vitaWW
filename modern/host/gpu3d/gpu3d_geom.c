@@ -266,6 +266,20 @@ static void mtx_mult(Mtx *cur, const Mtx *a) {
     if (a->m[3] == 0 && a->m[7] == 0 && a->m[11] == 0 && a->m[15] == 0x1000) {
         // a is affine (MTX_MULT_4x3/3x3, a 4x3 position matrix): the same sums without the zero terms, and the
         // 0x1000 * cur[3][j] term of the last row exactly as a shift.
+        if (cur->m[3] == 0 && cur->m[7] == 0 && cur->m[11] == 0 && cur->m[15] == 0x1000) {
+            // both affine (the position and vector matrices): the last column comes out 0, 0, 0, 0x1000 exactly
+            for (int i = 0; i < 4; i++) {
+                for (int j = 0; j < 3; j++) {
+                    s64 s = (s64)a->m[i * 4] * cur->m[j] + (s64)a->m[i * 4 + 1] * cur->m[4 + j] +
+                            (s64)a->m[i * 4 + 2] * cur->m[8 + j];
+                    if (i == 3) s += (s64)cur->m[12 + j] * 0x1000;
+                    r.m[i * 4 + j] = (s32)(s >> 12);
+                }
+                r.m[i * 4 + 3] = i == 3 ? 0x1000 : 0;
+            }
+            *cur = r;
+            return;
+        }
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 4; j++) {
                 s64 s = (s64)a->m[i * 4] * cur->m[j] + (s64)a->m[i * 4 + 1] * cur->m[4 + j] +
