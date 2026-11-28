@@ -1277,54 +1277,53 @@ static void gc_line(Engine *e, const Gpu2dFrameInput *in, int line) {
     // Coverage for the compose (it skips the layers of pixels without any): bit 7 of the low byte = an opaque pixel
     // of a shown 2D BG 0-2 or a sprite, bit 6 = of BG3 (the title moves BG3 sideways: it is looked up apart). The
     // window mask uses bits 0-5.
-    const u16 *cb[3];
-    int ncb = 0;
-    for (int n = 0; n < 3; n++)
-        if (p[n] != 4 && !(n == 0 && (dispcnt & 8))) cb[ncb++] = e->bg[n];
-    const int cov3 = p[3] != 4;
-    // BG1/BG2 that, when opaque, are in front of the 3D (a lower priority number; at equal priority BG0 wins)
-    const u16 *fr[2];
-    int nfr = 0;
+    // The 2D layers a pixel's coverage takes (BG 0-2 shown as 2D layers; BG3 apart) and BG1/BG2 that, when opaque,
+    // are in front of the 3D (a lower priority number; at equal priority BG0 wins): an empty layer's line when there
+    // are fewer, so one pass over the line does every pixel without branches.
+    static const u16 kNoLayer[SCREEN_W];
+    const u16 *cb[3] = {kNoLayer, kNoLayer, kNoLayer}, *fr[2] = {kNoLayer, kNoLayer};
+    for (int n = 0, k = 0; n < 3; n++)
+        if (p[n] != 4 && !(n == 0 && (dispcnt & 8))) cb[k++] = e->bg[n];
+    const u16 *b3 = p[3] != 4 ? e->bg[3] : kNoLayer;
     if (dispcnt & 8)
-        for (int n = 1; n < 3; n++)
-            if (p[n] != 4 && p[n] < p[0]) fr[nfr++] = e->bg[n];
-    u8 behind[SCREEN_W];
-    for (int x = 0; x < SCREEN_W; x++) {
-        u16 a = mask[x];
-        for (int i = 0; i < ncb; i++)
-            if (cb[i][x] & PIX_OPAQUE) { a |= 0x80; break; }
-        if (cov3 && (e->bg[3][x] & PIX_OPAQUE)) a |= 0x40;
-        ax[x] = a;
-        int front = 0;
-        for (int i = 0; i < nfr; i++) front |= fr[i][x] & PIX_OPAQUE;
-        behind[x] = (dispcnt & 8) && (a & 0x80) && !front;
+        for (int n = 1, k = 0; n < 3; n++)
+            if (p[n] != 4 && p[n] < p[0]) fr[k++] = e->bg[n];
+    // The obj texture's 0x4000: a pixel whose only 2D pixels (of BG 0-2) are behind an opaque 3D pixel, where there
+    // is no sprite (a sprite's own entry has 0x8000) - the compose's fast path may take it when the 3D there is
+    // opaque. Where on this line the compose may show just the 3D or the backdrop (gpu2d_compose.h gc_tile_quads):
+    // bit k of p[24..25] = some pixel of columns 16k..16k+15 has a 2D pixel or a sprite or hides the 3D by its window;
+    // p[27..28]: the groups with a BG3 pixel (the title moves BG3 sideways: the tiles follow it).
+    const unsigned behind3d = (dispcnt & 8) ? 0x4000u : 0u;
+    u32 g = 0, g3 = 0;
+    for (int x0 = 0; x0 < SCREEN_W; x0 += 16) {
+        unsigned t = 0, t3 = 0;
+        for (int x = x0; x < x0 + 16; x++) {
+            const unsigned op = (unsigned)(cb[0][x] | cb[1][x] | cb[2][x]) >> 15;   // (PIX_OPAQUE: bit 15)
+            const unsigned o3 = (unsigned)b3[x] >> 15, front = (unsigned)(fr[0][x] | fr[1][x]) >> 15;
+            const unsigned m = mask[x], a = m | op << 7 | o3 << 6;
+            ax[x] = (u16)a;
+            oc[x] = (u16)(behind3d & (0u - (op & ~front & 1u)));
+            t |= (a & 0xc0) | (~m & 1);
+            t3 |= o3;
+        }
+        g |= (t != 0) << (x0 >> 4);
+        g3 |= t3 << (x0 >> 4);
     }
-    // A pixel whose only 2D pixels (of BG 0-2) are behind an opaque 3D pixel: the obj texture's 0x4000 where there is
-    // no sprite (a sprite's own entry has 0x8000) - the compose's fast path may take it when the 3D there is opaque.
-    for (int x = 0; x < SCREEN_W; x++) oc[x] = behind[x] ? 0x4000 : 0;
     if (dispcnt & 0x1000) {
         for (int x = obj->lo < 0 ? 0 : obj->lo, xe = obj->hi > SCREEN_W ? SCREEN_W : obj->hi; x < xe; x++) {
             if (!obj->source[x]) continue;
             oc[x] = (u16)(obj_color(e, dispcnt, obj, x) | 0x8000);
             ax[x] |= (u16)((obj->prio[x] & 3) | (obj->kind[x] & 3) << 2 | (obj->alpha[x] & 15) << 4) << 8 | 0x80;
+            g |= 1u << (x >> 4);
             anyObj = 1;
         }
     }
     if (anyObj) __atomic_fetch_or(&sGc.used, 1u << 4, __ATOMIC_RELAXED);
-    {   // Where on this line the compose may show just the 3D or the backdrop (gpu2d_compose.h gc_tile_quads): bit k of
-        // p[24..25] = some pixel of columns 16k..16k+15 has a 2D pixel or a sprite or hides the 3D by its window;
-        // p[26] bit 0/1: the left/right side beside the 2D area can't (a layer carried there, or the edge column's
-        // window hides the 3D).
-        u32 g = 0;
-        for (int x = 0; x < SCREEN_W; x++)
-            if ((ax[x] & 0xc0) || (oc[x] & 0x8000) || !(ax[x] & 1)) g |= 1u << (x >> 4);
-        p[24] = (u8)g; p[25] = (u8)(g >> 8);
-        p[26] = (u8)((uni || !(ax[0] & 1) ? 1 : 0) | (uni || !(ax[SCREEN_W - 1] & 1) ? 2 : 0));
-        u32 g3 = 0;   // p[27..28]: the groups with a BG3 pixel (the title moves BG3 sideways: the tiles follow it)
-        for (int x = 0; x < SCREEN_W; x++)
-            if (ax[x] & 0x40) g3 |= 1u << (x >> 4);
-        p[27] = (u8)g3; p[28] = (u8)(g3 >> 8);
-    }
+    // p[26] bit 0/1: the left/right side beside the 2D area can't (a layer carried there, or the edge column's window
+    // hides the 3D)
+    p[24] = (u8)g; p[25] = (u8)(g >> 8);
+    p[26] = (u8)((uni || !(ax[0] & 1) ? 1 : 0) | (uni || !(ax[SCREEN_W - 1] & 1) ? 2 : 0));
+    p[27] = (u8)g3; p[28] = (u8)(g3 >> 8);
     memcpy(sGc.obj + line * SCREEN_W, oc, sizeof oc);
     memcpy(sGc.aux + line * SCREEN_W, ax, sizeof ax);
     memcpy(sGc.par + line * GPU2D_GC_PAR * 4, p, sizeof p);
@@ -1419,6 +1418,7 @@ static void sky_side_lines(Engine *e, const Band2d *w, int line, u32 *d) {
 }
 static void band2d_run_(Band2d *w) {
     Engine *e = w->be;
+    e->bgProf = w->mirror == 2;
     // e already holds a copy of the engine's inputs (regs, VRAM/palette/oam ptrs, objNextLine0 ...), taken on the
     // main thread at the end of the prepass - the live engine may be written by the game while this band runs.
     e->refX[0] = w->snap.refX[0]; e->refX[1] = w->snap.refX[1];

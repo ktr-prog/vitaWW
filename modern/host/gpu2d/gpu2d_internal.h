@@ -64,6 +64,7 @@ typedef struct Engine {
     ObjLine obj;
     ObjLine objNextLine0;
     int haveNextLine0;
+    int bgProf;   // (the log) count and time this engine's BG lines by kind: the menu's lines only (band2d_run_)
     int objMosaicLine, objMosaicCount;
     u32 out[SCREEN_W * SCREEN_H];
     u32 defer[SCREEN_W * SCREEN_H];

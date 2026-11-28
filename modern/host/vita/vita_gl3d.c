@@ -92,8 +92,8 @@ enum { IC_SLOTS = 4096, IC_MAX = 2048, IC_BUDGET = G3_IC_BUDGET };   // budget: 
 typedef struct { uint64_t h; GLuint tex; uint32_t lastUsed, bytes; uint8_t used, minA; } ImgEnt;   // minA: lowest texel alpha
 static ImgEnt sImg[IC_SLOTS];
 
-static GLint ds_wrap(int repeat, int flip) {
-    return flip ? GL_MIRRORED_REPEAT : (repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+static GLint ds_wrap(int repeat, int flip) {   // (the DS mirrors only a repeating texture: flip without repeat clamps)
+    return !repeat ? GL_CLAMP_TO_EDGE : flip ? GL_MIRRORED_REPEAT : GL_REPEAT;
 }
 static int img_slot(uint64_t h) {
     int i = (int)((uint32_t)(h ^ h >> 32) * 0x9e3779b1u >> 20) & (IC_SLOTS - 1);
@@ -308,10 +308,11 @@ static void lazy_init(void) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glBindRenderbuffer(GL_RENDERBUFFER, sDepthRb[i]);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT, FBO_W, FBO_H);
+        // depth + stencil: the stencil holds the translucent polygon ID of each pixel (g3w_render)
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, FBO_W, FBO_H);
         glBindFramebuffer(GL_FRAMEBUFFER, sFbo[i]);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sColorTex[i], 0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sDepthRb[i]);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, sDepthRb[i]);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     sReady = 1;
@@ -454,7 +455,10 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     float cr = (cc & 31) / 31.0f, cg = (cc >> 5 & 31) / 31.0f, cb = (cc >> 10 & 31) / 31.0f;
     glClearColor(cr, cg, cb, (r->clearAttrHi & 31) / 31.0f);
     glClearDepthf(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClearStencil(0xff);   // (no translucent pixel yet: no polygon ID - IDs are 0..63)
+    glStencilMask(0xff);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glDisable(GL_STENCIL_TEST);
 
     glEnable(GL_DEPTH_TEST);
     // Less, as the DS's own test (GBATEK: "less", or "equal" for the decals below): of two polygons at the same depth
@@ -484,7 +488,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     static u8 sCol8[64];
     static int col8Init;
     if (!col8Init) { col8Init = 1; for (int c = 0; c < 64; c++) sCol8[c] = (u8)((c * 255 + 31) / 63); }
-    int bn = 0, bi = 0, haveState = 0, curBlend = -1, curTest = -1;
+    int bn = 0, bi = 0, haveState = 0, curBlend = -1, curTest = -1, curId = -1, curDw = -1;
     GLuint curTex = 0;
 #define GL3D_FLUSH() do { \
         if (bi) { glVertexPointer(4, GL_FLOAT, 0, bPos); glColorPointer(4, GL_UNSIGNED_BYTE, 0, bCol8); \
@@ -530,7 +534,9 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         int blend = p->translucent ? 1 : 0;
         int atest = blend || (int)grpMinA[sPolyGrp[k]] * 31 <= arefN * 255;
         int full = bn + p->nv > BATCH_V || bi + (p->nv - 2) * 3 > BATCH_V * 3;
-        if (!haveState || tex != curTex || blend != curBlend || atest != curTest || full) {
+        // translucent: its polygon ID (the stencil test) and whether it updates the depth (attribute bit 11)
+        const int id = blend ? (int)(p->attr >> 24 & 63) : -1, dw = blend ? (int)(p->attr >> 11 & 1) : 1;
+        if (!haveState || tex != curTex || blend != curBlend || atest != curTest || id != curId || dw != curDw || full) {
             GL3D_FLUSH();
             if (atest != curTest) { if (atest) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST); curTest = atest; }
             if (tex) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex); } else glDisable(GL_TEXTURE_2D);
@@ -540,10 +546,21 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
                 glEnable(GL_BLEND);
                 glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
                 glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
-                glDepthMask(GL_FALSE);
+                // The DS draws a translucent pixel only over a pixel that no translucent polygon of the same ID has
+                // drawn (GBATEK; gpu3d_raster.c put_pixel): the pieces of one translucent surface that overlap are
+                // blended once, not twice. The stencil holds the pixel's translucent ID (0xff: none). Without it the
+                // beach's layers of water were all blended over each other: a hard edge where the soft wet sand and
+                // the shallow water's gradient should be. (The alpha test runs first: a texel dropped there does not
+                // take the pixel.)
+                if (curBlend != 1) {
+                    glEnable(GL_STENCIL_TEST);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                }
+                glStencilFunc(GL_NOTEQUAL, id, 0xff);
+                glDepthMask(dw ? GL_TRUE : GL_FALSE);
             }
-            else { glDisable(GL_BLEND); glDepthMask(GL_TRUE); }
-            curTex = tex; curBlend = blend; haveState = 1;
+            else { glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST); glDepthMask(GL_TRUE); }
+            curTex = tex; curBlend = blend; curId = id; curDw = dw; haveState = 1;
         }
         int tw = 8 << (p->texparam >> 20 & 7), th = 8 << (p->texparam >> 23 & 7);
         // No divisions per vertex (the A9's VFP divide is slow and unpipelined), same floats as before:
@@ -584,6 +601,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     glDepthMask(GL_TRUE);
+    glDisable(GL_STENCIL_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     // The draws are now in flight on the GPU; this FBO is read back next frame (no stall), not now.
     sPrevDraw = draw;

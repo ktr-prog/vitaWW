@@ -205,9 +205,9 @@ void gpu2d_render_bg_line(Engine *e, int n, int line) {
         gpu2d_feature(e, F_BG_MOSAIC);
         line -= line % ((mos >> 4 & 15) + 1);
     }
-    // (the log: engine B's BG lines by kind, and their time - engine B only: it is drawn only for the menus)
-    gBgKindN[e->num][kBgKinds[mode][n]][0]++;
-    const uint64_t tk0 = e->num ? host_plat_time_ns() : 0;
+    // (the log: the menu's BG lines by kind, and their time - only those: two clock reads per BG line cost the sky's
+    // lines, drawn three times each, and a counter shared by the band threads went back and forth between the cores)
+    const uint64_t tk0 = e->bgProf ? host_plat_time_ns() : 0;
     switch (kBgKinds[mode][n]) {
     case BG_TEXT: e->bgAny[n] = (u8)text_line(e, n, line, dst); break;
     case BG_AFFINE: affine_line(e, n, line, dst); break;
@@ -220,7 +220,10 @@ void gpu2d_render_bg_line(Engine *e, int n, int line) {
     }
     default: memset(dst, 0, sizeof e->bg[n]); e->bgAny[n] = 0; break;
     }
-    if (e->num) gBgKindN[1][kBgKinds[mode][n]][1] += host_plat_time_ns() - tk0;
+    if (e->bgProf) {
+        __atomic_fetch_add(&gBgKindN[1][kBgKinds[mode][n]][0], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gBgKindN[1][kBgKinds[mode][n]][1], host_plat_time_ns() - tk0, __ATOMIC_RELAXED);
+    }
     int mw = (mos & 15) + 1;
     if (mosaic && mw > 1)
         for (int x = 0; x < SCREEN_W; x++) dst[x] = dst[x - x % mw];

@@ -381,7 +381,9 @@ static inline void present_line_quads(const unsigned char *par, int parStride, f
 // A coordinate the fragment program computes makes it wait for each read in turn - that, not the arithmetic, is
 // what made the compose cost 13 ms. Sides of the 2D area: the layer textures clamp to their edge column, which is
 // the edge sample the compose wants there. uVFlip: the GPU's pixel rows run the other way from the quad's y (the
-// Vita: measured once at start, vita_gl.c), so the interpolated rows match gl_FragCoord's.
+// Vita: measured once at start, vita_gl.c), so the interpolated rows match gl_FragCoord's. uVVp: the columns the
+// viewport's -1..1 spans (the Vita's GL halves an odd viewport width rounding down - 339 drew 338 columns, the
+// picture squeezed into them and the last column left as it was - so it draws into an even one, uVW + 1).
 #define GC_VARYINGS_GLSL "varying vec2 vUv, vUv3, v3d, vP0, vP1, vP2, vP3, vP4, vP5;\nvarying vec4 vLg;\n"
 #define GC_VARY_FETCH(TEX) \
     "  vec4 L0 = " TEX "(uLp, vP0) * 255.0;\n" \
@@ -397,7 +399,7 @@ static inline void present_line_quads(const unsigned char *par, int parStride, f
     "  L3.w = L5.x + L5.y * 256.0 - 1024.0;\n" \
     "  L5 = vec4(L5.z + L5.w * 256.0 - 1024.0, lfast, 0.0, 0.0);\n"
 #define GC_VS_BODY \
-    "  float px = (aPos.x + 1.0) * 0.5 * uVW;\n" \
+    "  float px = (aPos.x + 1.0) * 0.5 * uVVp;\n" \
     "  float py = uVFlip > 0.5 ? (1.0 - aPos.y) * 96.0 : (aPos.y + 1.0) * 96.0;\n" \
     "  float xx = px - floor((uVW - 256.0) / 2.0);\n" \
     "  vUv = vec2(xx / 256.0, py / 192.0);\n" \
@@ -415,7 +417,7 @@ static const char kGcqFastFragmentShader[] =   // (the first pass: GC_FASTONLY)
     "void main() { vec2 fc = gl_FragCoord.xy;\n" GC_VARY_FETCH("texture2D")
     "  gl_FragColor = compose(fc, L0, L1, L2, L3, L4, L5, " GC_PARGS "); }\n";
 static const char kGcqVertexShader[] =
-    "attribute vec2 aPos;\nuniform float uVW, uV3dCols, uV3dTexW, uVBg3Shift, uVFlip, uVSkyTop;\nuniform vec2 uVLogoOfs;\n"
+    "attribute vec2 aPos;\nuniform float uVW, uVVp, uV3dCols, uV3dTexW, uVBg3Shift, uVFlip, uVSkyTop;\nuniform vec2 uVLogoOfs;\n"
     GC_VARYINGS_GLSL "void main() { gl_Position = vec4(aPos, 0.0, 1.0);\n" GC_VS_BODY "}\n";
 #define GC_CG_FS_MAIN \
     "float4 main(float4 fc : WPOS, float2 vUv : TEXCOORD0, float2 vUv3 : TEXCOORD1, float2 v3d : TEXCOORD2,\n" \
@@ -431,7 +433,7 @@ static const char kGcqFastFragmentShaderCg[] =
     "uniform sampler2D uLp;\n" GC_FRAGMENT_BODY GC_CG_FS_MAIN;
 static const char kGcqVertexShaderCg[] =
     "#define vec2 float2\n#define vec4 float4\n"
-    "void main(float2 aPos, uniform float uVW, uniform float uV3dCols, uniform float uV3dTexW, uniform float uVBg3Shift,\n"
+    "void main(float2 aPos, uniform float uVW, uniform float uVVp, uniform float uV3dCols, uniform float uV3dTexW, uniform float uVBg3Shift,\n"
     "          uniform float uVFlip, uniform float2 uVLogoOfs, uniform float uVSkyTop, out float4 oPos : POSITION, out float2 vUv : TEXCOORD0,\n"
     "          out float2 vUv3 : TEXCOORD1, out float2 v3d : TEXCOORD2, out float4 vLg : TEXCOORD3, out float2 vP0 : TEXCOORD4,\n"
     "          out float2 vP1 : TEXCOORD5, out float2 vP2 : TEXCOORD6, out float2 vP3 : TEXCOORD7, out float2 vP4 : TEXCOORD8,\n"

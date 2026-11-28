@@ -148,6 +148,13 @@ static GLuint sGcLp[2];   // the per-line parameters, decoded (gpu2d_compose.h g
 // 1:1 in the middle 256), in a texture GC_TEX_W wide (a multiple of 32 for the GPU surface).
 enum { GC_W = 339, GC_TEX_W = 352 };
 enum { GC_L = (GC_W - 256) / 2, GC_R = GC_W - 256 - GC_L };   // the side bars beside the DS's 256 columns: 41 left, 42 right
+// The compose's viewport: vitaGL's glViewport halves the width rounding down (x_scale = width >> 1), so an odd width
+// maps -1..1 onto one column less - the canvas drawn into 338 of its 339 columns (each column's picture computed
+// for its own pixel, but the interpolated coordinates off by up to a column at the right) and its last column never
+// drawn: the 3D showed through it (a line down the right edge of the screen in the iris wipe). An even viewport,
+// one column wider than the canvas: the quads stop at the canvas's GC_W (gc_vp_x), the shaders told the width (uVVp).
+enum { GC_VP = GC_W + (GC_W & 1) };
+static inline float gc_vp_x(float ndc) { return (ndc + 1.0f) * (float)GC_W / (float)GC_VP - 1.0f; }
 static GLint sGcLogoOn = -1, sGcLogoOfs = -1, sGcBg3Shift = -1, sGcMirror = -1, sGcObjMove = -1, sGcObjShift = -1;
 // The menu over the scene (gpu2d: engine B's picture, alpha 0 where it has nothing): a small pass of its own over
 // the composed canvas, in the 256 DS columns. (Kept out of the big compose shader, which is near the limits of the
@@ -249,6 +256,7 @@ static void gc_static_uniforms(GLuint prog) {
     for (int i = 0; i < 12; i++) glUniform1i(glGetUniformLocation(prog, kNames[i]), i);
     // (the vertex shader's copies: it works out the coordinates the fragment program reads at)
     glUniform1f(glGetUniformLocation(prog, "uVW"), (float)GC_W);
+    glUniform1f(glGetUniformLocation(prog, "uVVp"), (float)GC_VP);
     glUniform1f(glGetUniformLocation(prog, "uV3dCols"), (float)GC_W);
     glUniform1f(glGetUniformLocation(prog, "uV3dTexW"), (float)GC_W);
     glUseProgram(0);
@@ -395,23 +403,28 @@ static void copy_quad(GLuint tex, const float *uv) {
 // canvas (row 0 = DS line 0 = the top of the picture) into the 3x picture, nearest (the canvas texture's filter)
 static const float kCanvasUv[8] = {0, 1, (float)GC_W / GC_TEX_W, 1, 0, 0, (float)GC_W / GC_TEX_W, 0};
 static const float kFlatUv[8] = {0, 0, 1, 0, 0, 1, 1, 1};   // the 3D buffer / the 3x picture: row 0 at the bottom
-static void near_quad(void) {   // the canvas over the whole target, each pixel the canvas texel under it
+static void near_quad_at(const float *pos) {   // the canvas over the target, each pixel the canvas texel under it
     glUseProgram(sNearProg);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sGcCanvas);
     glEnableVertexAttribArray((GLuint)sNearPos);
     glEnableVertexAttribArray((GLuint)sNearTex);
-    glVertexAttribPointer((GLuint)sNearPos, 2, GL_FLOAT, GL_FALSE, 0, kFullPos);
+    glVertexAttribPointer((GLuint)sNearPos, 2, GL_FLOAT, GL_FALSE, 0, pos);
     glVertexAttribPointer((GLuint)sNearTex, 2, GL_FLOAT, GL_FALSE, 0, kCanvasUv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray((GLuint)sNearPos);
     glDisableVertexAttribArray((GLuint)sNearTex);
 }
+static void near_quad(void) { near_quad_at(kFullPos); }
 static void present_pre(void) {
+    // (an odd width: the viewport one column wider, the quad to PRE_W - the compose's GC_VP)
+    enum { PRE_VP = PRE_W + (PRE_W & 1) };
+    const float r = 2.0f * (float)PRE_W / (float)PRE_VP - 1.0f;
+    const float pos[8] = {-1, -1, r, -1, -1, 1, r, 1};
     glBindFramebuffer(GL_FRAMEBUFFER, sPreFbo);
-    glViewport(0, 0, PRE_W, PRE_H);
+    glViewport(0, 0, PRE_VP, PRE_H);
     glDisable(GL_BLEND);
-    near_quad();
+    near_quad_at(pos);
 }
 static void present_3d(unsigned tex3d) {
     glDisable(GL_BLEND);
@@ -552,7 +565,7 @@ static void gc_flip_measure(void) {
     static const float kQ[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, sGcFbo);
-    glViewport(0, 0, GC_W, 192);
+    glViewport(0, 0, GC_VP, 192);
     glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);
     glEnableVertexAttribArray((GLuint)a);
     glVertexAttribPointer((GLuint)a, 2, GL_FLOAT, GL_FALSE, 0, kQ);
@@ -684,6 +697,8 @@ static void gc_draw(const Gpu2dGc *gc, const float *quad, int tiled) {
         const int oy0 = sGcU.objShift > 0.5f ? (int)sGcU.mv[1] : 999, oy1 = sGcU.objShift > 0.5f ? (int)sGcU.mv[3] : 999;
         sGcTileFast = gc_tile_quads(gc->par, GPU2D_GC_PAR * 4, GC_W, (float)GC_W, sGcFlip > 0.5f, whole,
                                     sGcU.ovlOn > 0.5f, oy0, oy1, extra, fv, &nf, sv, &ns);
+        for (int i = 0; i < nf; i++) fv[i][0] = gc_vp_x(fv[i][0]);   // (into the even viewport: GC_VP)
+        for (int i = 0; i < ns; i++) sv[i][0] = gc_vp_x(sv[i][0]);
         // (auto: the tiles only when at least half of them take the small program; else the one quad)
         if (tiled == 2 && sGcTileFast * 2 < 432) tiled = 0;
         __atomic_fetch_add(&sGcStatFrames, 1, __ATOMIC_RELAXED);
@@ -870,7 +885,7 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
     glActiveTexture(GL_TEXTURE0);
 
     glBindFramebuffer(GL_FRAMEBUFFER, sGcFbo);   // the RGBA canvas texture is its colour attachment
-    glViewport(0, 0, GC_W, 192);
+    glViewport(0, 0, GC_VP, 192);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_ALPHA_TEST);
@@ -879,10 +894,11 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
     glDepthMask(GL_FALSE);
     sGcU.have3d = tex3d ? 1.0f : 0.0f;
     sGcU.ovlOn = ovl ? 1.0f : 0.0f;
-    static const float kQuad[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    static float kQuad[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    kQuad[2] = kQuad[6] = gc_vp_x(1.0f);   // (the canvas's columns of the even viewport)
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, sGcFbo);
-    glViewport(0, 0, GC_W, 192);
+    glViewport(0, 0, GC_VP, 192);
     if (probe && sGcTileProg) {   // both ways, each waited for: keep the faster for the frames that follow
         glFinish();
         uint64_t ta = host_plat_time_ns();
