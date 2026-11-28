@@ -109,7 +109,8 @@ static const char kGcVertexShader[] =
        lets the 3D through on a line with it (not outside the iris wipe's circle: the plain backdrop, black, there). \
        Here the sky texel under the pixel, for the pixels the canvas makes (blended with it); a pixel that is just \
        the sky is marked (alpha 0, as an exact 3D pixel) and the present draws the sky there at the screen's \
-       resolution (vita_gl.c present_sky) */ \
+       resolution (vita_gl.c present_sky); so is a 3D pixel part see-through (the fog, far away) over the sky only - \
+       the present blends the two at the screen's resolution, as this would */ \
     "  float skyHere = uSkyOn > 0.5 && on3d > 0.5 && bitOf(m, 1.0) > 0.5 &&\n" \
     "      (y + 0.5) * " GC_SKY_RS " < uSkyTop + 384.0 ? 1.0 : 0.0;\n" \
     "  if (skyHere > 0.5) bd = floor(pSk.rgb * 63.0 + 0.5);\n" \
@@ -218,7 +219,7 @@ static const char kGcVertexShader[] =
     "  if (l1 > 3.5 && l1 < 4.5 && kind > 0.5 && below2nd > 0.5) {\n" \
     "    if (kind > 1.5) o = blendc(c1, c2, oal + 1.0, 15.0 - oal); else o = blendc(c1, c2, eva, evb);\n" \
     "  } else if (a1 > 0.5 && below2nd > 0.5) {\n" \
-    "    if (a1 < 30.5) { o = blend3d(c1, c2, a1); pure = 0.0; }\n" \
+    "    if (a1 < 30.5) { o = blend3d(c1, c2, a1); if (!(skyHere > 0.5 && l2 > 4.5)) pure = 0.0; }\n" \
     "  } else if (bitOf(m, 32.0) > 0.5 && bitOf(first, lay2bit(l1)) > 0.5) {\n" \
     "    if (effect > 0.5 && effect < 1.5) { if (below2nd > 0.5) { o = blendc(c1, c2, eva, evb); pure = 0.0; } }\n" \
     "    else if (effect > 1.5 && effect < 2.5) { o = brighten(c1, evy, 8.0); pure = 0.0; }\n" \
@@ -453,7 +454,7 @@ static const char kGcqVertexShaderCg[] =
     "  float skyIn = uSkyOn > 0.5 && vLg.w < 193.0 / 194.0 ? 1.0 : 0.0;\n" \
     "  if (skyIn > 0.5) bd = floor(sk.rgb * 63.0 + 0.5);\n" \
     "  vec3 o = qa > 30.5 ? c : (qa < 0.5 ? bd : (b2 > 0.5 ? blend3d(c, bd, qa) : c));\n" \
-    "  float m3 = uNative < 0.5 && (qa > 30.5 || (qa > 0.5 && b2 < 0.5)) ? 1.0 : 0.0;\n" \
+    "  float m3 = uNative < 0.5 && (qa > 30.5 || (qa > 0.5 && (b2 < 0.5 || skyIn > 0.5))) ? 1.0 : 0.0;\n" \
     "  float al = m3 > 0.5 || (qa < 0.5 && skyIn > 0.5) ? 0.0 : 1.0;\n" \
     "  if (L2.z > 0.5 && L2.z < 1.5 && L2.w > 0.5) o = brighten(o, L2.w, 0.0);\n" \
     "  else if (L2.z > 1.5 && L2.z < 2.5 && L2.w > 0.5) o = darken(o, L2.w, 15.0);\n" \

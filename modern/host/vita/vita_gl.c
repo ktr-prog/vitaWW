@@ -128,6 +128,7 @@ unsigned gVitaRepeatsTotal;   // (never reset: vita_gl3d.c's GPU probe)
 uint64_t gVitaGpu3dNs, gVitaGpuComposeNs, gVitaGpuPresentNs;
 int gVitaGpuProbe, gVitaGpuProbed;
 unsigned long long gVitaComposeNs, gVitaSwapNs, gVitaPresents, gVitaFrameSwapNs;   // present split (reported with the 3D stats)
+unsigned long long gVitaComposeSetupNs, gVitaPresentDrawNs;   // (the log: the compose's setup before its draw; the present's draws)
 int gVitaGc;   // GPU compose active (also tells the 3D renderer to skip its readback)
 static GLuint sGcProg, sGcTex[2][8], sGcCanvas, sGcFbo;
 // The compose in tiles (gpu2d_compose.h gc_tile_quads): where a tile can only show the 3D or the backdrop, a small
@@ -317,22 +318,31 @@ static const char kNearFragmentCg[] =
     "  return tex2D(uTex, (floor(vTex * uSz.xy) + 0.5) * uSz.zw); }\n";
 // The sky (present_sky): over the 3D where the 3D has no pixel - its alpha 0 in the compose's 5 bits (below 8 / 255,
 // the compose's qa < 0.5, as the compose marks the sky: a translucent 3D pixel, the sea's, stays the 3D's).
+// A 3D pixel part see-through (5-bit alpha 1..30: the fog far away) on a line whose colour effects blend the 3D
+// with the backdrop (aB: BLDCNT's backdrop 2nd target) is blended with the sky as the compose's blend3d would - here
+// at the screen's resolution (the compose marks it: gpu2d_compose.h); opaque 3D stays as the copy left it.
 static const char kSkyVertexCg[] =
-    "void main(float2 aPos, float2 aTex, float2 aSky, out float4 oPos : POSITION, out float2 vTex : TEXCOORD0,\n"
-    "          out float2 vSky : TEXCOORD1) {\n"
-    "  oPos = float4(aPos, 0.0, 1.0); vTex = aTex; vSky = aSky; }\n";
+    "void main(float2 aPos, float2 aTex, float2 aSky, float aB, out float4 oPos : POSITION, out float2 vTex : TEXCOORD0,\n"
+    "          out float2 vSky : TEXCOORD1, out float vB : TEXCOORD2) {\n"
+    "  oPos = float4(aPos, 0.0, 1.0); vTex = aTex; vSky = aSky; vB = aB; }\n";
 static const char kKeyFragmentCg[] =
-    "float4 main(float2 vTex : TEXCOORD0, float2 vSky : TEXCOORD1, uniform sampler2D uTex, uniform sampler2D uSky) : COLOR {\n"
+    "float4 main(float2 vTex : TEXCOORD0, float2 vSky : TEXCOORD1, float vB : TEXCOORD2, uniform sampler2D uTex,\n"
+    "            uniform sampler2D uSky) : COLOR {\n"
     "  float4 c = tex2D(uTex, vTex);\n"
-    "  if (c.a > 7.5 / 255.0) discard;\n"
-    "  return tex2D(uSky, vSky); }\n";
+    "  float qa = floor(c.a * 255.0 / 8.0 + 0.01);\n"
+    "  if (qa > 30.5 || (qa > 0.5 && vB < 0.5)) discard;\n"
+    "  float4 s = tex2D(uSky, vSky);\n"
+    "  if (qa < 0.5) return s;\n"
+    "  float3 c6 = floor(c.rgb * 255.0 / 4.0 + 0.01), s6 = floor(s.rgb * 63.0 + 0.5);\n"
+    "  float3 o = floor((c6 * (qa + 1.0) + s6 * (31.0 - qa) + 16.0) / 32.0);\n"
+    "  return float4((o * 4.0 + floor(o / 16.0)) / 255.0, 1.0); }\n";
 static const char kFillVertexCg[] =
     "void main(float2 aPos, float4 aCol, out float4 oPos : POSITION, out float4 vCol : COLOR) {\n"
     "  oPos = float4(aPos, 0.0, 1.0); vCol = aCol; }\n";
 static const char kFillFragmentCg[] =
     "float4 main(float4 vCol : COLOR) : COLOR { return vCol; }\n";
 static GLuint sCopyProg, sFillProg, sNearProg, sPreTex, sPreFbo, sKeyProg;
-static GLint sKeyPos = -1, sKeyTex = -1, sKeySky = -1;
+static GLint sKeyPos = -1, sKeyTex = -1, sKeySky = -1, sKeyB = -1;
 static GLint sNearPos = -1, sNearTex = -1;
 static GLint sCopyPos = -1, sCopyTex = -1, sFillPos = -1, sFillCol = -1;
 static void present_init(void) {
@@ -344,11 +354,12 @@ static void present_init(void) {
         sKeyPos = glGetAttribLocation(sKeyProg, "aPos");
         sKeyTex = glGetAttribLocation(sKeyProg, "aTex");
         sKeySky = glGetAttribLocation(sKeyProg, "aSky");
+        sKeyB = glGetAttribLocation(sKeyProg, "aB");
         glUseProgram(sKeyProg);
         glUniform1i(glGetUniformLocation(sKeyProg, "uTex"), 0);
         glUniform1i(glGetUniformLocation(sKeyProg, "uSky"), 11);   // (the sky texture's unit: the compose's)
         glUseProgram(0);
-        if (sKeyPos < 0 || sKeyTex < 0 || sKeySky < 0) sKeyProg = 0;
+        if (sKeyPos < 0 || sKeyTex < 0 || sKeySky < 0 || sKeyB < 0) sKeyProg = 0;
     }
     fprintf(stderr, "vita_gl: present sky %s\n", sKeyProg ? "ready" : "unavailable");
     if (sNearProg) {
@@ -434,16 +445,29 @@ static void present_3d(unsigned tex3d) {
 // 3D buffer copied as always, then the sky where the 3D has no pixel, over the rows the sky's picture covers only
 // (the normal view: its top fifth). The canvas then goes over both, marked (alpha 0) where it is just the sky or the
 // 3D (gpu2d_compose.h).
-static void present_sky(unsigned tex3d, int top) {
+static void present_sky(const Gpu2dGc *gc, unsigned tex3d, int top) {
     present_3d(tex3d);
     int end = top + 2 * GPU2D_SKY_H;   // (the sky's picture and its edge rows)
     if (end > SCREEN_H) end = SCREEN_H;
     if (end <= 0) return;
-    const float yb = 1.0f - 2.0f * (float)end / SCREEN_H;   // (clip y: 1 at screen row 0)
-    const float pos[8] = {-1, yb, 1, yb, -1, 1, 1, 1};
-    const float t3[8] = {0, (yb + 1) * 0.5f, 1, (yb + 1) * 0.5f, 0, 1, 1, 1};   // (the 3D buffer: row 0 at the bottom)
-    const float v0 = (float)(2 - top) / (2.0f * GPU2D_SKY_H), v1 = (float)(end + 2 - top) / (2.0f * GPU2D_SKY_H);
-    const float sk[8] = {0, v1, 1, v1, 0, v0, 1, v0};
+    // one quad per DS line (its rows of the screen, as the canvas's nearest sample has them), with the line's aB
+    static float pos[GC_VERTS][2], t3[GC_VERTS][2], sk[GC_VERTS][2], bb[GC_VERTS];
+    int n = 0;
+    for (int y = 0; y < 192; y++) {
+        float r0 = (float)y * SCREEN_H / 192.0f, r1 = (float)(y + 1) * SCREEN_H / 192.0f;
+        if (r0 >= (float)end) break;
+        if (r1 > (float)end) r1 = (float)end;
+        const float b = gc->par[y * GPU2D_GC_PAR * 4 + 5] & 0x20 ? 1.0f : 0.0f;
+        const float ya = 1.0f - 2.0f * r0 / SCREEN_H, yb = 1.0f - 2.0f * r1 / SCREEN_H;   // (clip y: 1 at row 0)
+        const float va = (r0 + 2.0f - (float)top) / (2.0f * GPU2D_SKY_H), vb = (r1 + 2.0f - (float)top) / (2.0f * GPU2D_SKY_H);
+        const float q[6][3] = {{-1, ya, va}, {1, ya, va}, {-1, yb, vb}, {-1, yb, vb}, {1, ya, va}, {1, yb, vb}};
+        for (int k = 0; k < 6; k++, n++) {
+            pos[n][0] = q[k][0]; pos[n][1] = q[k][1];
+            t3[n][0] = (q[k][0] + 1.0f) * 0.5f; t3[n][1] = (q[k][1] + 1.0f) * 0.5f;   // (the 3D buffer: row 0 at the bottom)
+            sk[n][0] = t3[n][0]; sk[n][1] = q[k][2];
+            bb[n] = b;
+        }
+    }
     glDisable(GL_BLEND);
     glUseProgram(sKeyProg);
     glActiveTexture(GL_TEXTURE0 + 11);
@@ -453,13 +477,16 @@ static void present_sky(unsigned tex3d, int top) {
     glEnableVertexAttribArray((GLuint)sKeyPos);
     glEnableVertexAttribArray((GLuint)sKeyTex);
     glEnableVertexAttribArray((GLuint)sKeySky);
+    glEnableVertexAttribArray((GLuint)sKeyB);
     glVertexAttribPointer((GLuint)sKeyPos, 2, GL_FLOAT, GL_FALSE, 0, pos);
     glVertexAttribPointer((GLuint)sKeyTex, 2, GL_FLOAT, GL_FALSE, 0, t3);
     glVertexAttribPointer((GLuint)sKeySky, 2, GL_FLOAT, GL_FALSE, 0, sk);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glVertexAttribPointer((GLuint)sKeyB, 1, GL_FLOAT, GL_FALSE, 0, bb);
+    glDrawArrays(GL_TRIANGLES, 0, n);
     glDisableVertexAttribArray((GLuint)sKeyPos);
     glDisableVertexAttribArray((GLuint)sKeyTex);
     glDisableVertexAttribArray((GLuint)sKeySky);
+    glDisableVertexAttribArray((GLuint)sKeyB);
 }
 // The fades over the 3D: per DS line with a master brightness, white (up) or black (down) at factor / 16.
 static int present_fades(const Gpu2dGc *gc) {
@@ -543,7 +570,7 @@ static void present_draw(const Gpu2dGc *gc, unsigned tex3d, int has3d) {
         return;
     }
     if (has3d) {
-        if (sGcU.sky > 0.5f && sKeyProg && sSkyGlTex) present_sky(tex3d, (int)sGcU.skyTop);
+        if (sGcU.sky > 0.5f && sKeyProg && sSkyGlTex) present_sky(gc, tex3d, (int)sGcU.skyTop);
         else present_3d(tex3d);
         present_fades(gc);
     }
@@ -751,7 +778,12 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
     }
     glActiveTexture(GL_TEXTURE0 + 7);
     glBindTexture(GL_TEXTURE_2D, t[7]);
-    if (ovl) {
+    static uint32_t ovlLast[2][256 * 16];   // (per texture set: each set has its own overlay texture)
+    static int ovlHave[2];
+    const int os = gc->set & 1;
+    if (ovl && (!ovlHave[os] || memcmp(ovl, ovlLast[os], sizeof ovlLast[os]))) {   // (the counter changes twice a second)
+        memcpy(ovlLast[os], ovl, sizeof ovlLast[os]);
+        ovlHave[os] = 1;
         static uint8_t o[256 * 16 * 4];
         for (int i = 0; i < 256 * 16; i++) {
             uint32_t v = ovl[i];
@@ -899,6 +931,7 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, sGcFbo);
     glViewport(0, 0, GC_VP, 192);
+    gVitaComposeSetupNs += host_plat_time_ns() - t0;
     if (probe && sGcTileProg) {   // both ways, each waited for: keep the faster for the frames that follow
         glFinish();
         uint64_t ta = host_plat_time_ns();
@@ -955,7 +988,9 @@ void vita_gl_present_gc(const Gpu2dGc *gc, unsigned tex3d, const uint32_t *ovl) 
     if (!sCopyProg) present_init();
     if (sCopyProg != (GLuint)-1) {
         const int has3d = tex3d && !mirrorNow;
+        const uint64_t tpd = host_plat_time_ns();
         present_draw(gc, tex3d, has3d);
+        gVitaPresentDrawNs += host_plat_time_ns() - tpd;
         if (probe) {
             tp = host_plat_time_ns(); glFinish(); gVitaGpuPresentNs = host_plat_time_ns() - tp;
             gVitaGpuProbe = 0;
