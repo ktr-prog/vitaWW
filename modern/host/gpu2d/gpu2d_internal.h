@@ -60,7 +60,8 @@ typedef struct Engine {
     u16 bg[4][SCREEN_W];
     u8 bgAny[4];
     u8 objCand[128], objCandY[128], objCandH[128];   // + each candidate's y and bounding height   // band renderer: OAM entries that are not disabled (objCandOn), else all 128 are walked
-    int objCandN, objCandOn;   // the BG line just rendered may have an opaque pixel (0: all transparent)
+    int objCandN, objCandOn;
+    uint64_t objCandLine[SCREEN_H][2];   // per line: bit ci = candidate ci is on it (the band renderer, objCandOn)   // the BG line just rendered may have an opaque pixel (0: all transparent)
     ObjLine obj;
     ObjLine objNextLine0;
     int haveNextLine0;

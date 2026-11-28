@@ -54,10 +54,22 @@ void gpu2d_render_obj_line(Engine *e, int line, ObjLine *dst) {
     u32 dispcnt = reg32(e, REG_DISPCNT);
     if (line == 0) e->objMosaicLine = e->objMosaicCount = 0;
     if (!(dispcnt & 0x1000)) return;
-    int nc = e->objCandOn ? e->objCandN : 128;
-    for (int ci = 0; ci < nc; ci++) {
-        int i = e->objCandOn ? e->objCand[ci] : ci;
-        if (e->objCandOn && ((line - e->objCandY[ci]) & 0xff) >= e->objCandH[ci]) continue;   // not on this line
+    // (the band renderer: just the candidates on this line, in the same order)
+    const int cand = e->objCandOn && line >= 0 && line < SCREEN_H;
+    uint64_t cm[2] = {cand ? e->objCandLine[line][0] : 0, cand ? e->objCandLine[line][1] : 0};
+    for (int ci = 0; ci < 128; ci++) {
+        int i;
+        if (cand) {
+            const int k = cm[0] ? 0 : 1;
+            if (!cm[k]) break;
+            ci = k * 64 + __builtin_ctzll(cm[k]);
+            cm[k] &= cm[k] - 1;
+            i = e->objCand[ci];
+        } else if (e->objCandOn) {
+            if (ci >= e->objCandN) break;
+            i = e->objCand[ci];
+            if (((line - e->objCandY[ci]) & 0xff) >= e->objCandH[ci]) continue;   // not on this line
+        } else i = ci;
         const u8 *o = e->oam + i * 8;
         u16 a0 = (u16)(o[0] | o[1] << 8), a1 = (u16)(o[2] | o[3] << 8), a2 = (u16)(o[4] | o[5] << 8);
         int affine = a0 & 0x100, mode = a0 >> 10 & 3, shape = a0 >> 14;

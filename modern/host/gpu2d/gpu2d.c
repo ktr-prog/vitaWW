@@ -1295,19 +1295,27 @@ static void gc_line(Engine *e, const Gpu2dFrameInput *in, int line) {
     // p[27..28]: the groups with a BG3 pixel (the title moves BG3 sideways: the tiles follow it).
     const unsigned behind3d = (dispcnt & 8) ? 0x4000u : 0u;
     u32 g = 0, g3 = 0;
-    for (int x0 = 0; x0 < SCREEN_W; x0 += 16) {
-        unsigned t = 0, t3 = 0;
-        for (int x = x0; x < x0 + 16; x++) {
-            const unsigned op = (unsigned)(cb[0][x] | cb[1][x] | cb[2][x]) >> 15;   // (PIX_OPAQUE: bit 15)
-            const unsigned o3 = (unsigned)b3[x] >> 15, front = (unsigned)(fr[0][x] | fr[1][x]) >> 15;
-            const unsigned m = mask[x], a = m | op << 7 | o3 << 6;
-            ax[x] = (u16)a;
-            oc[x] = (u16)(behind3d & (0u - (op & ~front & 1u)));
-            t |= (a & 0xc0) | (~m & 1);
-            t3 |= o3;
+    {   // (one flat pass the compiler vectorizes, then the per-16-column flags from its result)
+        const u16 *restrict c0 = cb[0], *restrict c1 = cb[1], *restrict c2 = cb[2], *restrict f0 = fr[0],
+                            *restrict f1 = fr[1], *restrict bb = b3;
+        const u16 b3d = (u16)behind3d;
+        for (int x = 0; x < SCREEN_W; x++) {
+            const u16 op = (u16)((c0[x] | c1[x] | c2[x]) >> 15);   // (PIX_OPAQUE: bit 15)
+            const u16 o3 = (u16)(bb[x] >> 15), front = (u16)((f0[x] | f1[x]) >> 15);
+            ax[x] = (u16)(mask[x] | op << 7 | o3 << 6);
+            oc[x] = (u16)(b3d & (u16)(0u - (unsigned)(op & ~front & 1u)));
         }
-        g |= (t != 0) << (x0 >> 4);
-        g3 |= t3 << (x0 >> 4);
+        for (int x0 = 0; x0 < SCREEN_W; x0 += 16) {
+            // (the group's 16 entries as four 64-bit words: their OR and AND, then folded to 16 bits)
+            uint64_t w[4];
+            memcpy(w, ax + x0, sizeof w);
+            uint64_t o = w[0] | w[1] | w[2] | w[3], n = w[0] & w[1] & w[2] & w[3];
+            o |= o >> 32, o |= o >> 16, n &= n >> 32, n &= n >> 16;
+            const unsigned t = (unsigned)o, n0 = (unsigned)n & 1;
+            // t != 0 of (a & 0xc0) | (~m & 1) over the group: a pixel with a layer bit, or one without window bit 0
+            g |= (unsigned)((t & 0xc0) != 0 || !n0) << (x0 >> 4);
+            g3 |= (t >> 6 & 1) << (x0 >> 4);
+        }
     }
     if (dispcnt & 0x1000) {
         for (int x = obj->lo < 0 ? 0 : obj->lo, xe = obj->hi > SCREEN_W ? SCREEN_W : obj->hi; x < xe; x++) {
@@ -1443,6 +1451,16 @@ static void band2d_run_(Band2d *w) {
             e->objCandH[e->objCandN] = (u8)(bh > 255 ? 255 : bh);
         }
         e->objCand[e->objCandN++] = (u8)i;
+    }
+    // (and per line the candidates on it: the same test as gpu2d_render_obj_line's, ((line - y) & 0xff) < h)
+    memset(e->objCandLine, 0, sizeof e->objCandLine);
+    for (int ci = 0; ci < e->objCandN; ci++) {
+        const unsigned y0 = e->objCandY[ci], h = e->objCandH[ci];
+        const uint64_t bit = 1ull << (ci & 63);
+        for (unsigned r = 0; r < h; r++) {
+            const unsigned line = (y0 + r) & 0xff;
+            if (line < SCREEN_H) e->objCandLine[line][ci >> 6] |= bit;
+        }
     }
     e->objCandOn = 1;
     unsigned dirtyK = 0;
