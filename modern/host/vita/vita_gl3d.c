@@ -338,6 +338,33 @@ void *g3w_picture(void) { return 0; }
 unsigned vita_gl3d_frame_tex(void) { return sReady && sPrevDraw >= 0 ? sColorTex[sPrevDraw] : 0; }   // readback path only (out buffer), no shared picture
 
 #define BATCH_V 0xC000  // vertices per draw: vitaGL's glDrawArrays index limit (MAX_IDX_NUMBER)
+// --- decals (attribute bit 14: depth equal - ground patterns, laid designs, shadows) -------------------------------
+// The DS draws a decal's pixel where its depth is within +-0x200 of the depth there (gpu3d_raster.c depth_pass); in
+// the town's W-buffer mode the depth is w, so that margin is the same distance near the camera and far away. Here a
+// decal is drawn after the other opaque polygons with the less test, its depth moved 0x200 of w nearer: the depth
+// it would have 0x200 closer along its own projection (clip z = a w + b for every point a projection maps: a, b from
+// the polygon's two corners furthest apart in w). A fixed step in the GL depth (z / w) was a margin of w that grew
+// with the square of the distance - too small near the camera: designs and shadows by the player went in and out.
+static void decal_depth(const G3Polygon *p, const G3RenderState *r, float *zOut) {
+    const int n = p->nv;
+    float z[8], w[8];
+    for (int i = 0; i < n && i < 8; i++) {
+        const s32 *pos = p->hv[0] ? p->hv[i]->pos : p->v[i]->pos;
+        z[i] = (float)pos[2]; w[i] = (float)pos[3];
+    }
+    int lo = 0, hi = 0;
+    for (int i = 1; i < n && i < 8; i++) { if (w[i] < w[lo]) lo = i; if (w[i] > w[hi]) hi = i; }
+    if (!r->wbuffer || w[hi] - w[lo] < 64.0f) {   // (Z-buffer, or no spread to tell b: a small fixed step, as before)
+        for (int i = 0; i < n; i++) zOut[i] = z[i] - 1e-4f * w[i];
+        return;
+    }
+    const float a = (z[hi] - z[lo]) / (w[hi] - w[lo]), b = z[lo] - a * w[lo];
+    for (int i = 0; i < n; i++) {
+        float m = 512.0f;
+        if (m > w[i] * 0.5f) m = w[i] * 0.5f;
+        zOut[i] = w[i] > 0.0f ? z[i] + b * m / (w[i] - m) : z[i];
+    }
+}
 // --- fog -------------------------------------------------------------------------------------------------------
 // The DS's fog (DISP3DCNT bit 7; per polygon: attribute bit 15): after drawing, each pixel's colour and/or alpha goes
 // towards the fog colour / alpha by a density from its depth - the table's 32 entries from the fog offset on, each
@@ -357,20 +384,23 @@ static int fog_density(const G3RenderState *r, s32 z) {   // z: the depth >> 9 (
     }
     return d >= 127 ? 128 : d < 0 ? 0 : d;
 }
-static void fog_pass(const G3RenderState *r, const int *list, int n, float (*bPos)[4], u8 (*bCol8)[4], u16 *bIdx) {
+static void fog_pass(const G3RenderState *r, const int *list, int n, const GLuint *polyTex, float (*bPos)[4],
+                     u8 (*bCol8)[4], float (*bUv)[2], u16 *bIdx) {
     const u32 fc = r->fogColor, fa = fc >> 16 & 31;
     const int alphaOnly = (r->dispcnt & 0x40) != 0;
     u8 frgb[3];
     for (int i = 0; i < 3; i++) { u32 c = fc >> (5 * i) & 31; frgb[i] = (u8)((c * 255 + 15) / 31); }
-    // colour (not alpha-only): towards the fog colour by the density; alpha: times (1 - density) - then + fa x density
-    glDisable(GL_TEXTURE_2D);
-    glDisable(GL_ALPHA_TEST);
+    // colour (not alpha-only): towards the fog colour by the density; alpha: times (1 - density) - then + fa x density.
+    // Opaque polygons: over their own pixels (depth equal), no texture. Translucent ones (they write no depth: the tree
+    // tops, the fruit) over what is behind them (depth less or equal), their texture's alpha cutting their shape out.
     glDisable(GL_STENCIL_TEST);
     glEnable(GL_BLEND);
     glDepthMask(GL_FALSE);
-    glDepthFunc(GL_EQUAL);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glAlphaFunc(GL_GREATER, 0.0f);
+    glVertexPointer(4, GL_FLOAT, 0, bPos);
+    glColorPointer(4, GL_UNSIGNED_BYTE, 0, bCol8);
+    glTexCoordPointer(2, GL_FLOAT, 0, bUv);
     for (int pass = 0; pass < (fa ? 2 : 1); pass++) {
         if (pass == 0) {
             glColorMask(alphaOnly ? GL_FALSE : GL_TRUE, alphaOnly ? GL_FALSE : GL_TRUE, alphaOnly ? GL_FALSE : GL_TRUE, GL_TRUE);
@@ -379,44 +409,57 @@ static void fog_pass(const G3RenderState *r, const int *list, int n, float (*bPo
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
             glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ONE);
         }
-        int bn = 0, bi = 0;
-        for (int li = 0; li <= n; li++) {
-            const G3Polygon *p = li < n ? r->poly[list[li]] : NULL;
-            if (bi && (!p || bn + p->nv > BATCH_V || bi + (p->nv - 2) * 3 > BATCH_V * 3)) {
-                glVertexPointer(4, GL_FLOAT, 0, bPos);
-                glColorPointer(4, GL_UNSIGNED_BYTE, 0, bCol8);
-                glDrawElements(GL_TRIANGLES, bi, GL_UNSIGNED_SHORT, bIdx);
-                bn = bi = 0;
-            }
-            if (!p) break;
-            int any = 0;
-            for (int i = 0; i < p->nv; i++) {
-                const s32 *pos = p->hv[0] ? p->hv[i]->pos : p->v[i]->pos;
-                s32 z;
-                if (r->wbuffer) z = (pos[3] > 0xffffff ? 0xffffff : pos[3] < 0 ? 0 : pos[3]) >> 9;
-                else {
-                    s64 zz = pos[3] ? ((s64)pos[2] << 23) / pos[3] + 0x7fffff : 0;
-                    z = (s32)((zz < 0 ? 0 : zz > 0xffffff ? 0xffffff : zz) >> 9);
+        for (int kind = 0; kind < 2; kind++) {   // 0 opaque, 1 translucent
+            if (kind == 0) { glDisable(GL_TEXTURE_2D); glDisable(GL_ALPHA_TEST); glDepthFunc(GL_EQUAL); }
+            else { glEnable(GL_TEXTURE_2D); glEnable(GL_ALPHA_TEST); glDepthFunc(GL_LEQUAL); }
+            int bn = 0, bi = 0;
+            GLuint cur = 0;
+            for (int li = 0; li <= n; li++) {
+                const G3Polygon *p = li < n ? r->poly[list[li]] : NULL;
+                if (p && (p->translucent ? 1 : 0) != kind) continue;
+                const GLuint tex = p && kind ? polyTex[li] : 0;
+                if (bi && (!p || tex != cur || bn + p->nv > BATCH_V || bi + (p->nv - 2) * 3 > BATCH_V * 3)) {
+                    glDrawElements(GL_TRIANGLES, bi, GL_UNSIGNED_SHORT, bIdx);
+                    bn = bi = 0;
                 }
-                const int d = fog_density(r, z);
-                any |= d;
-                // the same position as the drawing above (depth equal), the decals' pull included
-                const float zEq = (p->attr & 0x4000) ? 1e-4f : 0.0f;
-                const int o = bn + i;
-                bPos[o][0] = (float)pos[0]; bPos[o][1] = (float)pos[1]; bPos[o][2] = (float)pos[2] - zEq * (float)pos[3];
-                bPos[o][3] = (float)pos[3];
-                bCol8[o][0] = frgb[0]; bCol8[o][1] = frgb[1]; bCol8[o][2] = frgb[2];
-                bCol8[o][3] = (u8)(pass ? (fa * (u32)d * 255 + 31 * 64) / (31 * 128) : ((u32)d * 255 + 64) / 128);
+                if (!p) break;
+                int any = 0;
+                float zd[8];
+                if (p->attr & 0x4000) decal_depth(p, r, zd);
+                const int tw = 8 << (p->texparam >> 20 & 7), th = 8 << (p->texparam >> 23 & 7);
+                const float su = 1.0f / (16.0f * tw), sv = 1.0f / (16.0f * th);
+                for (int i = 0; i < p->nv; i++) {
+                    const G3VHot *v = p->hv[0] ? p->hv[i] : NULL;
+                    const s32 *pos = v ? v->pos : p->v[i]->pos;
+                    s32 z;
+                    if (r->wbuffer) z = (pos[3] > 0xffffff ? 0xffffff : pos[3] < 0 ? 0 : pos[3]) >> 9;
+                    else {
+                        s64 zz = pos[3] ? ((s64)pos[2] << 23) / pos[3] + 0x7fffff : 0;
+                        z = (s32)((zz < 0 ? 0 : zz > 0xffffff ? 0xffffff : zz) >> 9);
+                    }
+                    const int d = fog_density(r, z);
+                    any |= d;
+                    // the same position as the drawing above (the decals' pull included)
+                    const int o = bn + i;
+                    bPos[o][0] = (float)pos[0]; bPos[o][1] = (float)pos[1];
+                    bPos[o][2] = (p->attr & 0x4000) ? zd[i] : (float)pos[2];
+                    bPos[o][3] = (float)pos[3];
+                    bCol8[o][0] = frgb[0]; bCol8[o][1] = frgb[1]; bCol8[o][2] = frgb[2];
+                    bCol8[o][3] = (u8)(pass ? (fa * (u32)d * 255 + 31 * 64) / (31 * 128) : ((u32)d * 255 + 64) / 128);
+                    const s16 *tc = v ? v->tex : p->v[i]->tex;
+                    bUv[o][0] = (float)tc[0] * su; bUv[o][1] = (float)tc[1] * sv;
+                }
+                if (!any) continue;   // (not fogged at any corner: nothing to do)
+                if (tex != cur) { glBindTexture(GL_TEXTURE_2D, tex); cur = tex; }
+                for (int i = 1; i + 1 < p->nv; i++) { bIdx[bi++] = (u16)bn; bIdx[bi++] = (u16)(bn + i); bIdx[bi++] = (u16)(bn + i + 1); }
+                bn += p->nv;
             }
-            if (!any) continue;   // (not fogged at any corner: nothing to do)
-            for (int i = 1; i + 1 < p->nv; i++) { bIdx[bi++] = (u16)bn; bIdx[bi++] = (u16)(bn + i); bIdx[bi++] = (u16)(bn + i + 1); }
-            bn += p->nv;
         }
     }
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthFunc(GL_LESS);
     glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
 }
 
 
@@ -581,9 +624,10 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     static int col8Init;
     if (!col8Init) { col8Init = 1; for (int c = 0; c < 64; c++) sCol8[c] = (u8)((c * 255 + 31) / 63); }
     static int sFogPoly[MAX_POLYGONS];
+    static GLuint sFogTex[MAX_POLYGONS];
     int nFog = 0;
     const int fogOn = (r->dispcnt & 0x80) != 0;
-    int bn = 0, bi = 0, haveState = 0, curBlend = -1, curTest = -1, curId = -1, curDw = -1, curOpq = -1, curTexOn = -1;
+    int bn = 0, bi = 0, haveState = 0, curBlend = -1, curTest = -1, curId = -1, curTexOn = -1;
     GLuint curTex = 0;
     // The arrays are the same every draw: given once (vitaGL marks the vertex program's inputs to be set up again
     // on each glVertexPointer, then re-patched it for every draw)
@@ -593,21 +637,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
 #define GL3D_DRAW() do { \
         uint64_t tg_ = host_plat_time_ns(); glDrawElements(GL_TRIANGLES, bi, GL_UNSIGNED_SHORT, bIdx); \
         sStGlNs += host_plat_time_ns() - tg_; sStDraws++; } while (0)
-    // A translucent polygon at full polygon alpha (translucent by its texture's format: A3I5 / A5I3 - tree tops,
-    // fruit) has opaque texels too, and the DS draws those as an opaque pixel: depth written, no translucent-ID test
-    // (gpu3d_raster.c put_pixel, alpha 31). So such a batch is drawn twice: its opaque texels first (alpha test at
-    // 31 / 31, depth written, no stencil), then the rest as translucent - the texels already drawn fail the depth
-    // test then (equal depth: not less). With the ID test on every texel, a fruit was cut where a tree top of the
-    // same ID had drawn first.
-#define GL3D_FLUSH() do { \
-        if (bi) { \
-            if (curBlend == 1 && curOpq == 1) { \
-                glDisable(GL_STENCIL_TEST); glDepthMask(GL_TRUE); glAlphaFunc(GL_GREATER, 30.5f / 31.0f); \
-                GL3D_DRAW(); \
-                glEnable(GL_STENCIL_TEST); glDepthMask(curDw ? GL_TRUE : GL_FALSE); glAlphaFunc(GL_GREATER, aref); \
-            } \
-            GL3D_DRAW(); } \
-        bn = bi = 0; } while (0)
+#define GL3D_FLUSH() do { if (bi) GL3D_DRAW(); bn = bi = 0; } while (0)
     // Render opaque polygons sorted by texture (same texture batches into one draw, cutting GXM texture-bind
     // flushes - the dominant 3D render cost when the scene interleaves many textures). Depth test resolves the
     // opaque image regardless of draw order. Translucent polygons follow in submission order (order matters).
@@ -646,12 +676,18 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         int blend = p->translucent ? 1 : 0;
         int atest = blend || (int)grpMinA[sPolyGrp[k]] * 31 <= arefN * 255;
         int full = bn + p->nv > BATCH_V || bi + (p->nv - 2) * 3 > BATCH_V * 3;
-        // translucent: its polygon ID (the stencil test) and whether it updates the depth (attribute bit 11)
-        const int id = blend ? (int)(p->attr >> 24 & 63) : -1, dw = blend ? (int)(p->attr >> 11 & 1) : 1;
-        const int opq = blend && (p->attr >> 16 & 31) == 31;   // (its texels at alpha 31 are opaque: GL3D_FLUSH)
-        if (fogOn && (p->attr & 0x8000) && nFog < MAX_POLYGONS) sFogPoly[nFog++] = k;   // (the fog pass, below)
-        if (!haveState || tex != curTex || blend != curBlend || atest != curTest || id != curId || dw != curDw ||
-            opq != curOpq || full) {
+        // Translucent: drawn over what is there with no depth written (as before the last two builds: with the depth
+        // written - the DS's own way for its opaque texels and for attribute bit 11 - the fruit on the trees went in
+        // and out behind the tree tops, and the DS's translucent order and depth are not what is drawn here).
+        // The DS's translucent polygon ID rule (a translucent pixel is not drawn over one a translucent polygon of
+        // the same ID drew - the stencil holds the pixel's ID, 0xff none; gpu3d_raster.c put_pixel) for see-through
+        // polygons (polygon alpha below 31: the beach's layers of water, blended once where they overlap, not over
+        // and over); not for those translucent only by their texture's format at full alpha (tree tops, fruit): their
+        // opaque texels are opaque pixels to the DS, which that rule never stops. (The alpha test runs first: a texel
+        // dropped there does not take the pixel.)
+        const int id = blend && (p->attr >> 16 & 31) < 31 ? (int)(p->attr >> 24 & 63) : -1;
+        if (fogOn && (p->attr & 0x8000) && nFog < MAX_POLYGONS) sFogTex[nFog] = tex, sFogPoly[nFog++] = k;   // (below)
+        if (!haveState || tex != curTex || blend != curBlend || atest != curTest || id != curId || full) {
             GL3D_FLUSH();
             if (atest != curTest) { if (atest) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST); curTest = atest; }
             // (state changed only when it changes: vitaGL marks its fixed-function shaders dirty on every
@@ -665,22 +701,19 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
                     glEnable(GL_BLEND);
                     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
                     glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
-                }
-                // The DS draws a translucent pixel only over a pixel that no translucent polygon of the same ID has
-                // drawn (GBATEK; gpu3d_raster.c put_pixel): the pieces of one translucent surface that overlap are
-                // blended once, not twice. The stencil holds the pixel's translucent ID (0xff: none). Without it the
-                // beach's layers of water were all blended over each other: a hard edge where the soft wet sand and
-                // the shallow water's gradient should be. (The alpha test runs first: a texel dropped there does not
-                // take the pixel.)
-                if (curBlend != 1) {
-                    glEnable(GL_STENCIL_TEST);
+                    glDepthMask(GL_FALSE);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                 }
-                if (id != curId) glStencilFunc(GL_NOTEQUAL, id, 0xff);
-                if (dw != curDw) glDepthMask(dw ? GL_TRUE : GL_FALSE);
+                if (id != curId) {
+                    if (id < 0) glDisable(GL_STENCIL_TEST);
+                    else {
+                        if (curId < 0) glEnable(GL_STENCIL_TEST);
+                        glStencilFunc(GL_NOTEQUAL, id, 0xff);
+                    }
+                }
             }
             else if (curBlend != 0) { glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST); glDepthMask(GL_TRUE); }
-            curTex = tex; curBlend = blend; curId = id; curDw = dw; curOpq = opq; haveState = 1;
+            curTex = tex; curBlend = blend; curId = id; haveState = 1;
         }
         int tw = 8 << (p->texparam >> 20 & 7), th = 8 << (p->texparam >> 23 & 7);
         // No divisions per vertex (the A9's VFP divide is slow and unpipelined), same floats as before:
@@ -688,10 +721,8 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         // two, so multiplying is bit-identical to dividing by 16 and then by tw/th; alpha is per polygon.
         const float su = 1.0f / (16.0f * tw), sv = 1.0f / (16.0f * th);
         const u8 a8 = p->translucent ? (u8)(((p->attr >> 16 & 31) * 255 + 15) / 31) : 255;
-        // depth-equal: pulled forward by 1e-4 in NDC depth - far above the float error of two coplanar polygons'
-        // interpolated depths and the depth buffer's steps, and (W-buffered, as the town is) still a small fraction
-        // of a unit at the usual distances
-        const float zEq = (p->attr & 0x4000) ? 1e-4f : 0.0f;   // (2e-5 was within the depth buffer's steps far away)
+        float zd[8];
+        if (p->attr & 0x4000) decal_depth(p, r, zd);   // (decals: 0x200 of w nearer - decal_depth)
         for (int i = 0; i < p->nv; i++) {
             const G3VHot *v = p->hv[0] ? p->hv[i] : (const G3VHot *)0;
             G3VHot tmp;
@@ -704,7 +735,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
             // DS clip-space position (pos[]=NDC*w); GL does the divide/viewport/depth and clips the frustum.
             // v->color is the 9-bit interpolation value, so >>3 to the displayed 6-bit channel.
             const int o = bn + i;
-            bPos[o][0] = (float)v->pos[0]; bPos[o][1] = (float)v->pos[1]; bPos[o][2] = (float)v->pos[2] - zEq * (float)v->pos[3];
+            bPos[o][0] = (float)v->pos[0]; bPos[o][1] = (float)v->pos[1]; bPos[o][2] = (p->attr & 0x4000) ? zd[i] : (float)v->pos[2];
             bPos[o][3] = (float)v->pos[3];
             bCol8[o][0] = sCol8[(v->color[0] >> 3) & 63]; bCol8[o][1] = sCol8[(v->color[1] >> 3) & 63];
             bCol8[o][2] = sCol8[(v->color[2] >> 3) & 63]; bCol8[o][3] = a8;
@@ -716,7 +747,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     }
     GL3D_FLUSH();
 #undef GL3D_FLUSH
-    if (nFog) fog_pass(r, sFogPoly, nFog, bPos, bCol8, bIdx);
+    if (nFog) fog_pass(r, sFogPoly, nFog, sFogTex, bPos, bCol8, bUv, bIdx);
 #undef GL3D_DRAW
 
     glDisableClientState(GL_VERTEX_ARRAY);

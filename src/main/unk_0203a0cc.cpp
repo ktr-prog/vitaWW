@@ -944,8 +944,30 @@ void Camera::updateModeDefault() {
             sHostOutdoorPreset = FALSE;
             loadPose(0, 0);
         }
-#endif
+        // The camera turned or moved with the right stick (a cell of the grid other than the middle): it keeps the
+        // player in the middle of the picture, as indoors (targetFocus = the player there), walking or not - the
+        // town's slack (dragFocusTo: the player may walk off the middle by a margin before it follows) left him off
+        // to the side of a turned camera. The gap left when the stick is used closes over a few frames, measured from
+        // where the player was (so it closes while he walks too), then the focus stays on him.
+        static VecFx32 sGap;
+        static BOOL sCentred;
+        if (presetRow != 1 || presetCol != 1) {
+            if (!sCentred) {
+                sGap.x = targetFocus.x - d.x, sGap.z = targetFocus.z - d.z;
+                sCentred = TRUE;
+            }
+            sGap.x -= sGap.x / 4, sGap.z -= sGap.z / 4;
+            if (sGap.x > -0x40 && sGap.x < 0x40 && sGap.z > -0x40 && sGap.z < 0x40) sGap.x = sGap.z = 0;
+            targetFocus.x = d.x + sGap.x;
+            targetFocus.y = d.y;
+            targetFocus.z = d.z + sGap.z;
+        } else {
+            sCentred = FALSE;
+            dragFocusTo((VecFx32 *)&d);
+        }
+#else
         dragFocusTo((VecFx32 *)&d);
+#endif
     }
     VecFx32 v;
     R096_TAIL(v)
