@@ -1582,36 +1582,67 @@ static u32 bg2_palette_mask(const Engine *e1) {
         }
     return mask;
 }
+// Change detection by comparison with a kept copy (instead of hashing the same bytes): each check walks its blocks
+// in the same order; a block that differs from the copy (or a different layout) bumps the generation, the value the
+// callers compare with the one before. memcmp/memcpy run much faster than the hash chain on the Vita.
+typedef struct { u8 *buf; u32 cap, off, lastOff; u32 gen; int chg; } Trk;
+static void trk_add(Trk *t, const void *p, u32 n) {
+    if (t->off + n > t->cap) {
+        u32 cap = (t->off + n) * 2;
+        u8 *b = (u8 *)realloc(t->buf, cap);
+        if (!b) { t->chg = 1; return; }
+        t->buf = b, t->cap = cap, t->chg = 1;
+        memcpy(t->buf + t->off, p, n);
+    } else if (memcmp(t->buf + t->off, p, n)) {
+        memcpy(t->buf + t->off, p, n);
+        t->chg = 1;
+    }
+    t->off += n;
+}
+static void trk_u32(Trk *t, u32 v) { trk_add(t, &v, 4); }
+static u32 trk_end(Trk *t) {
+    if (t->off != t->lastOff) t->chg = 1;
+    t->lastOff = t->off;
+    t->off = 0;
+    if (t->chg) t->gen++;
+    t->chg = 0;
+    return t->gen;
+}
 static u32 sub_state_hash(const Engine *e1, int mirror) {
-    u32 g = 0x9e3779b9u, h = mix32(2166136261u, (u32)mirror);
-    h = sub_regs_hash(e1, mirror, h);
+    static Trk sTrk[2];
+    Trk *t = &sTrk[mirror != 0];
+    trk_u32(t, (u32)mirror);
+    trk_u32(t, sub_regs_hash(e1, mirror, 2166136261u));
     if (mirror)
-        h = hash_words(h, g, e1->palette, 0x400, &g);
+        trk_add(t, e1->palette, 0x400);
     else {
         u32 pm = bg2_palette_mask(e1);
-        h = mix32(h, pm);
+        trk_u32(t, pm);
         for (int i = 0; i < 16; i++)
-            if (pm >> i & 1) h = hash_words(h, g, e1->palette + i * 32, 32, &g);
+            if (pm >> i & 1) trk_add(t, e1->palette + i * 32, 32);
     }
     for (int i = 0; i < 8; i++) {   // engine B: 128 KB of BG VRAM (and of OBJ VRAM), 16 KB granules, each once
         int seen = 0;
         for (int j = 0; j < i; j++) seen |= e1->bgGran[j] == e1->bgGran[i];
-        h = mix32(h, e1->bgGran[i] != NULL);   // (contents, not where the snapshot copy happens to be)
-        if (e1->bgGran[i] && !seen) h = hash_words(h, g, e1->bgGran[i], 0x4000, &g);
+        trk_u32(t, e1->bgGran[i] != NULL);   // (contents, not where the snapshot copy happens to be)
+        if (e1->bgGran[i] && !seen) trk_add(t, e1->bgGran[i], 0x4000);
     }
-    for (int i = 0; i < 4; i++)
-        if (e1->bgExtPal[i]) h = hash_words(h, g, e1->bgExtPal[i], 0x2000, &g);
+    for (int i = 0; i < 4; i++) {
+        trk_u32(t, e1->bgExtPal[i] != NULL);
+        if (e1->bgExtPal[i]) trk_add(t, e1->bgExtPal[i], 0x2000);
+    }
     if (mirror) {
-        h = hash_words(h, g, e1->oam, 0x400, &g);
+        trk_add(t, e1->oam, 0x400);
         for (int i = 0; i < 8; i++) {
             int seen = 0;
             for (int j = 0; j < i; j++) seen |= e1->objGran[j] == e1->objGran[i];
-            h = mix32(h, e1->objGran[i] != NULL);
-            if (e1->objGran[i] && !seen) h = hash_words(h, g, e1->objGran[i], 0x4000, &g);
+            trk_u32(t, e1->objGran[i] != NULL);
+            if (e1->objGran[i] && !seen) trk_add(t, e1->objGran[i], 0x4000);
         }
-        if (e1->objExtPal) h = hash_words(h, g, e1->objExtPal, 0x2000, &g);
+        trk_u32(t, e1->objExtPal != NULL);
+        if (e1->objExtPal) trk_add(t, e1->objExtPal, 0x2000);
     }
-    return mix32(h, g);
+    return trk_end(t);
 }
 // Engine B's whole picture (the menus, the boot screens) is redrawn line by line: only the lines whose registers or
 // palette changed, the lines a changed OAM entry covers (before or after), or all of them when its VRAM changed.
@@ -1794,13 +1825,17 @@ static int vram_mark(const Engine *e1, const u8 (*regs)[REG_SIZE], u8 *dirty) {
     }
     return all;
 }
-static u32 ext_pal_hash(const Engine *e1) {   // the extended palettes engine B has switched on
-    u32 g = 0x9e3779b9u, h = 0x85ebca6bu, dc = reg32(e1, REG_DISPCNT);
+static u32 ext_pal_hash(const Engine *e1) {   // the extended palettes engine B has switched on (a generation)
+    static Trk t;
+    u32 dc = reg32(e1, REG_DISPCNT);
+    trk_u32(&t, dc >> 30);
     if (dc & 0x40000000u)
-        for (int i = 0; i < 4; i++)
-            if (e1->bgExtPal[i]) h = hash_words(h, g, e1->bgExtPal[i], 0x2000, &g);
-    if ((dc & 0x80000000u) && e1->objExtPal) h = hash_words(h, g, e1->objExtPal, 0x2000, &g);
-    return mix32(h, g);
+        for (int i = 0; i < 4; i++) {
+            trk_u32(&t, e1->bgExtPal[i] != NULL);
+            if (e1->bgExtPal[i]) trk_add(&t, e1->bgExtPal[i], 0x2000);
+        }
+    if ((dc & 0x80000000u) && e1->objExtPal) trk_add(&t, e1->objExtPal, 0x2000);
+    return trk_end(&t);
 }
 static u8 sBDirty[SCREEN_H];
 static u32 sBLineSig[SCREEN_H], sBVramSig;
