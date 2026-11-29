@@ -5,6 +5,21 @@
 #include "gpu2d_internal.h"
 #include "../plat.h"
 
+// Whether n bytes (n a multiple of 32) differ: 8 words at a time, exiting at the first 32 bytes that differ. (The
+// Vita's newlib memcmp is far slower on these sizes; the answer is the same.)
+static inline int bytes_differ(const void *a, const void *b, u32 n) {
+    const u8 *p = (const u8 *)a, *q = (const u8 *)b;
+    for (u32 i = 0; i < n; i += 32) {
+        u32 x[8], y[8];
+        memcpy(x, p + i, 32);
+        memcpy(y, q + i, 32);
+        if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) | (x[4] ^ y[4]) | (x[5] ^ y[5]) |
+            (x[6] ^ y[6]) | (x[7] ^ y[7]))
+            return 1;
+    }
+    return 0;
+}
+
 static Engine sEngine[2];
 static int sSingle, sSingleBlank, sA3dNow, sA3dPrev, sOutdoors;
 static u8 sSkyA[SCREEN_W * SCREEN_H];
@@ -1593,7 +1608,7 @@ static void trk_add(Trk *t, const void *p, u32 n) {
         if (!b) { t->chg = 1; return; }
         t->buf = b, t->cap = cap, t->chg = 1;
         memcpy(t->buf + t->off, p, n);
-    } else if (memcmp(t->buf + t->off, p, n)) {
+    } else if ((n & 31) ? memcmp(t->buf + t->off, p, n) != 0 : bytes_differ(t->buf + t->off, p, n)) {
         memcpy(t->buf + t->off, p, n);
         t->chg = 1;
     }
@@ -1692,7 +1707,7 @@ static int piece_changed(const Engine *e1, int k, u32 a) {   // the 32-byte piec
     const u8 *src = vram_ptr(e1, k, c << 5);
     if (!src) src = zero;
     u8 *q = sPrevV[k] + (c << 5);
-    int d = memcmp(src, q, 32) != 0;
+    int d = bytes_differ(src, q, 32);
     if (d) memcpy(q, src, 32);
     sChkStamp[k][c] = sChkFrame;
     sChkRes[k][c] = (u8)d;
@@ -1923,8 +1938,14 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
             bi++;
         }
         memcpy(s2dRegSnap[line], se->regs, REG_SIZE);   // capture registers for this line before hblank mutates them
-        memcpy(s2dPalSnap[line], se->palette, 0x400);   // capture palette for this line (hblank sky/water gradients)
-        s2dPalLine[line] = s2dPalSnap[line];   // (comparing with the line above first measured slower on the Vita)
+        // capture palette for this line (hblank sky/water gradients): a line whose palette is the line above's
+        // shares its snapshot (compared 32 bytes at a time: no 1 KB copy into a cold line of the array)
+        if (line && !bytes_differ(se->palette, s2dPalLine[line - 1], 0x400))
+            s2dPalLine[line] = s2dPalLine[line - 1];
+        else {
+            memcpy(s2dPalSnap[line], se->palette, 0x400);
+            s2dPalLine[line] = s2dPalSnap[line];
+        }
         window_vertical(e, line);
         if (line == 0) { e->objMosaicLine = 0; e->objMosaicCount = 0; }  // matches obj-render's line-0 reset
         obj_mosaic_y(e, line);
@@ -1940,7 +1961,7 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
             int whole1 = !skyBand || line == 0 || (line >> 3) % 24 == palTurn % 24 || bAllPal;
             sPalDiffB[line] = 0;
             if (sn[0] != lv[0] || sn[1] != lv[1]) sn[0] = lv[0], sn[1] = lv[1], sPalDiffB[line] = 1;
-            if (whole1 && memcmp(sn, lv, 0x400)) {
+            if (whole1 && bytes_differ(sn, lv, 0x400)) {
                 memcpy(sn, lv, 0x400), sPalDiffB[line] = 1;
                 if (skyBand && line == 0) palAll = 1;
             } else if (palAll && line) {
@@ -1955,8 +1976,8 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
             if (bSnap)   // (engine B's snapshots: against the frame before's, line for line)
                 palDiff = sPalDiffB[line], palh = 0;
             else {
-                const u8 *pl = s2dPalSnap[line], *pp = line ? s2dPalSnap[line - 1] : NULL;
-                if (!pp || memcmp(pl, pp, 0x400)) {
+                const u8 *pl = s2dPalLine[line], *pp = line ? s2dPalLine[line - 1] : NULL;
+                if (!pp || (pl != pp && bytes_differ(pl, pp, 0x400))) {
                     u32 g;
                     palh = hash_words(0x27d4eb2du, 0, pl, 0x400, &g);
                     palh = mix32(palh, g);

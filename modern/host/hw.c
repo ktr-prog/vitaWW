@@ -29,12 +29,13 @@ static u64 sIoCount;
 static u8 sIo0[PAGE] __attribute__((aligned(8)));
 static u8 sIoB[PAGE] __attribute__((aligned(8)));
 static u8 sIo1[PAGE] __attribute__((aligned(8)));
-u8 *host_io(u32 a) { return a >= IO1 ? sIo1 + (a - IO1) : a >= IOB ? sIoB + (a - IOB) : sIo0 + (a - IO0); }
+static inline u8 *io_ptr(u32 a) { return a >= IO1 ? sIo1 + (a - IO1) : a >= IOB ? sIoB + (a - IOB) : sIo0 + (a - IO0); }
+u8 *host_io(u32 a) { return io_ptr(a); }
 static int is_io(u32 a) { return (a >= IO0 && a < IOB + PAGE) || (a >= IO1 && a < IO1 + PAGE); }
 
 void host_vram_control(u32 addr, u8 value);
-#define R16(a) (*(u16 *)host_io(a))
-#define R32(a) (*(u32 *)host_io(a))
+#define R16(a) (*(u16 *)io_ptr(a))
+#define R32(a) (*(u32 *)io_ptr(a))
 
 #define LINE_CYCLES 2130u
 #define FRAME_LINES 263u
@@ -58,8 +59,11 @@ static u32 sIF;
 void host_irq_raise(u32 m) { sIF |= m; }
 void host_irq_ack(u32 m) { sIF &= ~m; }
 u32 host_irq_pending(void) {
-    u32 lines = sIF | (render_gx_fifo_irq_level() ? 1u << 21 : 0);
-    return (R32(0x04000208) & 1) ? (R32(0x04000210) & lines) : 0;
+    if (!(R32(0x04000208) & 1)) return 0;   // IME off (the FIFO level is only asked when IE can take it)
+    const u32 ie = R32(0x04000210);
+    u32 lines = sIF;
+    if ((ie & 1u << 21) && render_gx_fifo_irq_level()) lines |= 1u << 21;
+    return ie & lines;
 }
 
 typedef struct { u64 start; u16 reload; int shift; int on; int irq; int cascade; } Timer;
@@ -625,16 +629,16 @@ static void update_display(void) {
 
 static void divide(void) {
     u16 cnt = R16(0x04000280);
-    int64_t n = (cnt & 3) == 0 ? (int32_t)R32(0x04000290) : *(int64_t *)host_io(0x04000290);
-    int64_t d = (cnt & 3) == 2 ? *(int64_t *)host_io(0x04000298) : (int32_t)R32(0x04000298);
+    int64_t n = (cnt & 3) == 0 ? (int32_t)R32(0x04000290) : *(int64_t *)io_ptr(0x04000290);
+    int64_t d = (cnt & 3) == 2 ? *(int64_t *)io_ptr(0x04000298) : (int32_t)R32(0x04000298);
     int64_t q, r;
     if (d == 0) { q = n < 0 ? 1 : -1; r = n; R16(0x04000280) = cnt | 0x4000; }
     else { q = n / d; r = n % d; R16(0x04000280) = cnt & ~0x4000; }
-    *(int64_t *)host_io(0x040002a0) = q;
-    *(int64_t *)host_io(0x040002a8) = r;
+    *(int64_t *)io_ptr(0x040002a0) = q;
+    *(int64_t *)io_ptr(0x040002a8) = r;
 }
 static void square_root(void) {
-    u64 v = (R16(0x040002b0) & 1) ? *(u64 *)host_io(0x040002b8) : R32(0x040002b8);
+    u64 v = (R16(0x040002b0) & 1) ? *(u64 *)io_ptr(0x040002b8) : R32(0x040002b8);
     u64 r = 0, bit = 1ull << 62;
     while (bit > v) bit >>= 2;
     while (bit) { if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; } else r >>= 1; bit >>= 2; }
@@ -997,13 +1001,13 @@ void host_exit_dumps(void) {
 
 static u32 io_load(u32 a, u32 size) {
     io_read(a);
-    return size == 1 ? *host_io(a) : size == 2 ? *(u16 *)host_io(a) : *(u32 *)host_io(a);
+    return size == 1 ? *io_ptr(a) : size == 2 ? *(u16 *)io_ptr(a) : *(u32 *)io_ptr(a);
 }
 static void io_store(u32 a, u32 size, u32 v) {
     u32 old = R32(a & ~3u);
-    if (size == 1) *host_io(a) = (u8)v;
-    else if (size == 2) *(u16 *)host_io(a) = (u16)v;
-    else *(u32 *)host_io(a) = v;
+    if (size == 1) *io_ptr(a) = (u8)v;
+    else if (size == 2) *(u16 *)io_ptr(a) = (u16)v;
+    else *(u32 *)io_ptr(a) = v;
     io_write(a, old);
 }
 int host_irq_ready(void);
@@ -1112,7 +1116,7 @@ unsigned long long HostIo_Read(uintptr_t addr, unsigned int size) {
         u32 cost = io_read_cost(a);
         if (cost) { sCycles += cost; run_events(); }
         else io_spin_check();
-        unsigned long long v = size == 1 ? *host_io(a) : size == 2 ? *(u16 *)host_io(a) : *(u32 *)host_io(a);
+        unsigned long long v = size == 1 ? *io_ptr(a) : size == 2 ? *(u16 *)io_ptr(a) : *(u32 *)io_ptr(a);
         io_access_done();
         gHostPhase = ph;
         return v;
@@ -1126,8 +1130,8 @@ unsigned long long HostIo_Read(uintptr_t addr, unsigned int size) {
         else io_spin_check();
         lazy_math(a & ~3u);
         if (size == 8) lazy_math((a & ~3u) + 4);
-        unsigned long long v = size == 1 ? *host_io(a) : size == 2 ? *(u16 *)host_io(a) : size == 4 ? *(u32 *)host_io(a)
-                             : (*(u32 *)host_io(a) | (unsigned long long)*(u32 *)host_io(a + 4) << 32);
+        unsigned long long v = size == 1 ? *io_ptr(a) : size == 2 ? *(u16 *)io_ptr(a) : size == 4 ? *(u32 *)io_ptr(a)
+                             : (*(u32 *)io_ptr(a) | (unsigned long long)*(u32 *)io_ptr(a + 4) << 32);
         io_access_done();
         gHostPhase = ph;
         return v;
@@ -1173,9 +1177,9 @@ unsigned long long HostIo_Write(uintptr_t addr, unsigned int size, unsigned long
         unsigned char ph = gHostPhase;
         if (ph == PH_GAME) gHostPhase = PH_IO;
         sIoCount++;
-        if (size == 1) *host_io(a) = (u8)v;
-        else if (size == 2) *(u16 *)host_io(a) = (u16)v;
-        else *(u32 *)host_io(a) = (u32)v;
+        if (size == 1) *io_ptr(a) = (u8)v;
+        else if (size == 2) *(u16 *)io_ptr(a) = (u16)v;
+        else *(u32 *)io_ptr(a) = (u32)v;
         if (!sTimingLegacy) { sPollAddr = ~0u; io_spin_check(); }
         io_access_done();
         gHostPhase = ph;
@@ -1185,10 +1189,10 @@ unsigned long long HostIo_Write(uintptr_t addr, unsigned int size, unsigned long
         unsigned char ph = gHostPhase;
         if (ph == PH_GAME) gHostPhase = PH_IO;
         sIoCount++;
-        if (size == 1) *host_io(a) = (u8)v;
-        else if (size == 2) *(u16 *)host_io(a) = (u16)v;
-        else if (size == 4) *(u32 *)host_io(a) = (u32)v;
-        else { *(u32 *)host_io(a) = (u32)v; *(u32 *)host_io(a + 4) = (u32)(v >> 32); }
+        if (size == 1) *io_ptr(a) = (u8)v;
+        else if (size == 2) *(u16 *)io_ptr(a) = (u16)v;
+        else if (size == 4) *(u32 *)io_ptr(a) = (u32)v;
+        else { *(u32 *)io_ptr(a) = (u32)v; *(u32 *)io_ptr(a + 4) = (u32)(v >> 32); }
         math_written(a, size);
         if (!sTimingLegacy) { sPollAddr = ~0u; io_spin_check(); }
         io_access_done();

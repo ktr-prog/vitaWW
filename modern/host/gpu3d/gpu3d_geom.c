@@ -280,6 +280,22 @@ static void mtx_mult(Mtx *cur, const Mtx *a) {
             *cur = r;
             return;
         }
+        if (cur->m[1] == 0 && cur->m[2] == 0 && cur->m[3] == 0 && cur->m[4] == 0 && cur->m[6] == 0 &&
+            cur->m[7] == 0 && cur->m[12] == 0 && cur->m[13] == 0 && cur->m[15] == 0) {
+            // cur is a perspective projection (the clip matrix: projection x position): the sums below without
+            // their zero terms - the same values
+            const s32 c0 = cur->m[0], c5 = cur->m[5], c8 = cur->m[8], c9 = cur->m[9], c10 = cur->m[10],
+                      c11 = cur->m[11], c14 = cur->m[14];
+            for (int i = 0; i < 4; i++) {
+                const s64 a0 = a->m[i * 4], a1 = a->m[i * 4 + 1], a2 = a->m[i * 4 + 2];
+                r.m[i * 4 + 0] = (s32)((a0 * c0 + a2 * c8) >> 12);
+                r.m[i * 4 + 1] = (s32)((a1 * c5 + a2 * c9) >> 12);
+                r.m[i * 4 + 2] = (s32)((a2 * c10 + (i == 3 ? (s64)c14 * 0x1000 : 0)) >> 12);
+                r.m[i * 4 + 3] = (s32)((a2 * c11) >> 12);
+            }
+            *cur = r;
+            return;
+        }
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 4; j++) {
                 s64 s = (s64)a->m[i * 4] * cur->m[j] + (s64)a->m[i * 4 + 1] * cur->m[4 + j] +

@@ -3,7 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #if HOST_VITA
-#define HOST_VITA_AUDIO 1
+#define HOST_VITA_AUDIO 0
 #else
 #define HOST_VITA_AUDIO 0
 #endif
@@ -275,6 +275,7 @@ static s32 run_channel(int ch) {
 }
 
 static inline void pan_out(int ch, s32 v, s64 *l, s64 *r) {
+    if (!v) return;   // (a silent or stopped voice adds 0 to both sides)
     s32 pan = (s32)(spu_ch[ch].cnt >> 16 & 0x7f);
     *l += ((s64)v * (128 - pan)) >> 10;
     *r += ((s64)v * pan) >> 10;
@@ -319,8 +320,8 @@ static void mix_one(s16 out[2]) {
     if (!(spu_soundcnt & 0x1000)) pan_out(1, v[1], &l, &r);
     if (!(spu_soundcnt & 0x2000)) pan_out(3, v[3], &l, &r);
     for (int i = 4; i < 16; i++) pan_out(i, v[i], &l, &r);
-    capture(0, spu_capcnt[0] & 2 ? clamp16(v[0] >> 11) : clamp16(l >> 8));
-    capture(1, spu_capcnt[1] & 2 ? clamp16(v[2] >> 11) : clamp16(r >> 8));
+    if (spu_capcnt[0] & 0x80) capture(0, spu_capcnt[0] & 2 ? clamp16(v[0] >> 11) : clamp16(l >> 8));
+    if (spu_capcnt[1] & 0x80) capture(1, spu_capcnt[1] & 2 ? clamp16(v[2] >> 11) : clamp16(r >> 8));
     s64 lo = 0, ro = 0, dummy = 0;
     switch (spu_soundcnt >> 8 & 3) {
     case 0: lo = l; break;
