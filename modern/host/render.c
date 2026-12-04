@@ -107,7 +107,9 @@ void render_init(void) {
     // 3D through the g3w_* seam (vita_gl3d.c) in readback mode - the GPU rasterizes, the software 2D compositor
     // still composites. Falls back to the software rasterizer otherwise (no crash).
     extern int vita_gl3d_available(void);
-    if (sOwn3d && !sCompare && !sGpuDisplay && vita_gl3d_available()) {
+    // ACWW_GL3D=0 (acww-options.txt): the DS-exact software rasterizer instead, to tell a GPU-path difference apart
+    if (env_is("ACWW_GL3D", "0")) fprintf(stderr, "render: ACWW_GL3D=0: software 3D rasterizer (GPU 3D off)\n");
+    else if (sOwn3d && !sCompare && !sGpuDisplay && vita_gl3d_available()) {
         if (gpu3d_use_wgpu(0, 0, 1, 1)) fprintf(stderr, "render: Vita GPU 3D rasterizer active\n");
         else fprintf(stderr, "render: Vita GPU 3D unavailable; software rasterizer\n");
     }
