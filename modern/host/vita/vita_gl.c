@@ -243,7 +243,13 @@ static GLuint cached_program(const char *vsrc, const char *fsrc, const char *nam
 // The compose's fixed uniforms (any of the compose programs).
 // The 3D is drawn at the DS's own resolution, the canvas's (vita_gl3d.c FBO_W x FBO_H): the canvas carries the 3D's
 // pixels itself (uNative: none marked as the 3D's), and the present is the canvas enlarged - with the sky under it.
-enum { NATIVE_3D = 0 };   // (off: the 3D at the screen's resolution - vita_gl3d.c FBO_W)
+// (off: the 3D at the screen's resolution - vita_gl3d.c FBO_W; ACWW_NATIVE3D=1 in acww-options.txt: on, to compare)
+static int native_3d(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ACWW_NATIVE3D"); on = e && *e == '1'; if (on) fprintf(stderr, "vita_gl: ACWW_NATIVE3D=1: the 3D at the DS's resolution\n"); }
+    return on;
+}
+#define NATIVE_3D native_3d()
 static void gc_static_uniforms(GLuint prog) {
     glUseProgram(prog);
     glUniform1f(glGetUniformLocation(prog, "uNative"), NATIVE_3D ? 1.0f : 0.0f);
