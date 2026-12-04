@@ -2271,11 +2271,13 @@ uint32_t gpu3d_read32(uint32_t addr) {
 static unsigned sCommitSwapped;
 unsigned gpu3d_commit_swapped(void) { return sCommitSwapped; }
 unsigned gpu3d_swaps_issued(void) { return sMtSwapsQueued; }
+unsigned gG3CommitLag[4];   // (render.c log) pipelined commits: drawn frame 0 / 1 / 2 behind, none new
 int gpu3d_pipelined(void) { return sMT && sMtAsync; }
 void gpu3d_bind_banks(const uint8_t *const bank[9], const uint8_t cnt[9]) {
     gG3Banks = bank;
     memcpy(gG3VramCntFrame, cnt, sizeof gG3VramCntFrame);
 }
+extern unsigned gG3CommitLag[4];
 void gpu3d_commit(const uint8_t *const bank[9]) {
     if (gHostGxStageN) HostGx_StageFlush();
     gG3Banks = bank;
@@ -2302,10 +2304,24 @@ void gpu3d_commit(const uint8_t *const bank[9]) {
         if (!sMtAsync) mt_sync_r(2);
         sCommitSwapped = 0;
         if (sMtAsync) {
+            // The frame the game just finished, every time: when the worker is still building it, wait for it. Taking
+            // whatever was finished made the drawn 3D alternate between that frame and the one before (and now and
+            // then repeat one, then skip one) - 60 fps, but the 3D moved unevenly, a judder against the 2D (the sky,
+            // the HUD) while the camera moved. (The wait is the worker's tail of the frame; "commit" in the log.)
+            {
+                unsigned newest = 0;
+                for (int b = 0; b < 2; b++)
+                    if (__atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT && sBankTag[b] > newest) newest = sBankTag[b];
+                if (newest != sMtSwapsQueued && sMtSwapsQueued != sMtSwapsDone) mt_sync_r(2);
+            }
             // Take the newest finished frame (an older unpicked one is dropped and its bank freed).
             int pick = -1;
             for (int b = 0; b < 2; b++)
                 if (__atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT && (pick < 0 || sBankTag[b] > sBankTag[pick])) pick = b;
+            {   // (the log) how far the drawn geometry frame is behind the one the game just finished
+                unsigned lag = pick < 0 ? 3 : sMtSwapsQueued - sBankTag[pick];
+                gG3CommitLag[lag > 3 ? 3 : lag]++;
+            }
             if (pick >= 0) {
                 for (int b = 0; b < 2; b++)
                     if (b != pick && __atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT) {

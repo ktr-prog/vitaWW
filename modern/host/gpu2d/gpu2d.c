@@ -1632,32 +1632,61 @@ static int logo_text_bg2(const Engine *e1) {
     const u32 mode = reg32(e1, REG_DISPCNT) & 7;
     return mode <= 1 || mode == 3;
 }
-static void bg2_text_track(Trk *t, const Engine *e1) {
+// The map is compared with a kept copy first (one memcmp); while it is unchanged, so are the tiles it uses and the
+// palettes it draws with: those are kept as runs of consecutive tile bytes (built when the map changed) and checked
+// run by run, and the 16-colour palette mask (bg2_palette_mask) is kept with them.
+static u32 bg2_text_track(Trk *t, const Engine *e1) {
     const u16 cnt = reg16(e1, 0x0c);
     const u32 dc = reg32(e1, REG_DISPCNT);
     static const u8 kBlocks[4] = {1, 2, 2, 4};
     const u32 base = (u32)(cnt >> 8 & 31) * 0x800 + (e1->num == 0 ? (dc >> 27 & 7) * 0x10000 : 0);   // (gpu2d_bg.c map_base)
     const u32 cb = (u32)(cnt >> 2 & 15) * 0x4000 + (e1->num == 0 ? (dc >> 24 & 7) * 0x10000 : 0);   // (char_base)
     const u32 tb = (cnt & 0x80) ? 64 : 32, nb = kBlocks[cnt >> 14];
-    trk_u32(t, cnt);
-    static u8 seen[1024];
-    memset(seen, 0, sizeof seen);
+    static u8 map[4][0x800];
+    static u32 key = ~0u, keyCb, keyMask, pm, nRuns;
+    static struct { u32 a, n; } runs[1024];
+    static const u8 *gran[8];
+    int same = key == (u32)cnt && keyCb == cb && keyMask == e1->bgMask && !memcmp(gran, e1->bgGran, sizeof gran);
+    const u8 *mp[4] = {0};
     for (u32 b = 0; b < nb; b++) {
         const u32 a = (base + b * 0x800) & e1->bgMask;
-        const u8 *mp = e1->bgGran[a >> 14];
-        trk_u32(t, mp != NULL);
-        if (!mp) continue;
-        mp += a & 0x3fff;   // (2 KB blocks, 2 KB aligned: never across a 16 KB granule)
-        trk_add(t, mp, 0x800);
-        for (u32 i = 0; i < 0x800; i += 2) {
-            const u32 tile = (u32)(mp[i] | mp[i + 1] << 8) & 0x3ff;
-            if (seen[tile]) continue;
-            seen[tile] = 1;
-            const u32 ta = (cb + tile * tb) & e1->bgMask;
-            const u8 *tp = e1->bgGran[ta >> 14];
-            trk_u32(t, tile << 1 | (tp != NULL));
-            if (tp) trk_add(t, tp + (ta & 0x3fff), tb);   // (32 / 64-byte tiles, aligned: within one granule)
+        mp[b] = e1->bgGran[a >> 14] ? e1->bgGran[a >> 14] + (a & 0x3fff) : NULL;   // (2 KB blocks: within a granule)
+        if (!mp[b]) same = 0;
+        else if (same && bytes_differ(mp[b], map[b], 0x800)) same = 0;
+    }
+    trk_u32(t, cnt);
+    for (u32 b = 0; b < nb; b++) {
+        trk_u32(t, mp[b] != NULL);
+        if (mp[b]) trk_add(t, mp[b], 0x800);
+    }
+    if (!same) {   // the map (or where it and the tiles are) changed: the tiles it uses, as runs, and its palettes
+        key = cnt, keyCb = cb, keyMask = e1->bgMask;
+        memcpy(gran, e1->bgGran, sizeof gran);
+        static u8 used[1024];
+        memset(used, 0, sizeof used);
+        pm = 0;
+        for (u32 b = 0; b < nb; b++) {
+            if (!mp[b]) continue;
+            memcpy(map[b], mp[b], 0x800);
+            for (u32 i = 0; i < 0x800; i += 2) {
+                used[(mp[b][i] | mp[b][i + 1] << 8) & 0x3ff] = 1;
+                pm |= 1u << (mp[b][i + 1] >> 4);
+            }
         }
+        if (cnt & 0x80) pm = 0xffff;   // (256 colours: bg2_palette_mask's all)
+        nRuns = 0;
+        for (u32 tile = 0; tile < 1024; tile++) {
+            if (!used[tile]) continue;
+            const u32 ta = (cb + tile * tb) & e1->bgMask;
+            if (nRuns && runs[nRuns - 1].a + runs[nRuns - 1].n == ta && ((ta & 0x3fff) != 0)) runs[nRuns - 1].n += tb;
+            else runs[nRuns].a = ta, runs[nRuns].n = tb, nRuns++;   // (a run never crosses a 16 KB granule)
+        }
+    }
+    trk_u32(t, nRuns);
+    for (u32 r = 0; r < nRuns; r++) {
+        const u8 *tp = e1->bgGran[runs[r].a >> 14];
+        trk_u32(t, runs[r].a << 1 | (tp != NULL));
+        if (tp) trk_add(t, tp + (runs[r].a & 0x3fff), runs[r].n);
     }
     const int ext = (cnt & 0x80) && (dc & 0x40000000u);
     trk_u32(t, (u32)ext);
@@ -1666,22 +1695,23 @@ static void bg2_text_track(Trk *t, const Engine *e1) {
             trk_u32(t, e1->bgExtPal[i] != NULL);
             if (e1->bgExtPal[i]) trk_add(t, e1->bgExtPal[i], 0x2000);
         }
+    return pm;
 }
 static u32 sub_state_hash(const Engine *e1, int mirror) {
     static Trk sTrk[2];
     Trk *t = &sTrk[mirror != 0];
     trk_u32(t, (u32)mirror);
     trk_u32(t, sub_regs_hash(e1, mirror, 2166136261u));
+    const int logoText = !mirror && logo_text_bg2(e1);
     if (mirror)
         trk_add(t, e1->palette, 0x400);
     else {
-        u32 pm = bg2_palette_mask(e1);
+        u32 pm = logoText ? bg2_text_track(t, e1) : bg2_palette_mask(e1);   // (the logo: only what BG2 reads)
         trk_u32(t, pm);
         for (int i = 0; i < 16; i++)
             if (pm >> i & 1) trk_add(t, e1->palette + i * 32, 32);
     }
-    if (!mirror && logo_text_bg2(e1)) bg2_text_track(t, e1);   // (the logo: only what BG2 reads)
-    else {
+    if (!logoText) {
         for (int i = 0; i < 8; i++) {   // engine B: 128 KB of BG VRAM (and of OBJ VRAM), 16 KB granules, each once
             int seen = 0;
             for (int j = 0; j < i; j++) seen |= e1->bgGran[j] == e1->bgGran[i];
@@ -1799,7 +1829,7 @@ static void sky_bg3_check(const Engine *e1, int changed) {
     sSkyBg3Empty = 1;
 }
 // Marks the lines drawn from changed VRAM; returns 1 when that cannot be narrowed (all lines then).
-static int vram_mark(const Engine *e1, const u8 (*regs)[REG_SIZE], u8 *dirty) {
+static int vram_mark(const Engine *e1, const u8 (*regs)[REG_SIZE], u8 *dirty, u32 ignoreBg) {
     if (++sChkFrame == 0) { memset(sChkStamp, 0, sizeof sChkStamp); sChkFrame = 1; }
     const u8 *r0 = regs[0];
     u32 dc = (u32)(r0[0] | r0[1] << 8 | r0[2] << 16 | (u32)r0[3] << 24);
@@ -1839,7 +1869,7 @@ static int vram_mark(const Engine *e1, const u8 (*regs)[REG_SIZE], u8 *dirty) {
         }
     }
     for (int n = 0; n < 4; n++) {   // BG lines showing changed map entries or tiles
-        if (!(dc >> (8 + n) & 1)) continue;
+        if (!(dc >> (8 + n) & 1) || (ignoreBg >> n & 1)) continue;   // (BGs the picture does not draw)
         u16 cnt = (u16)(r0[8 + 2 * n] | r0[9 + 2 * n] << 8);
         u32 mode = dc & 7;
         int text = n <= 1 || (n == 2 && (mode == 0 || mode == 1 || mode == 3)) || (n == 3 && mode == 0);
@@ -2075,7 +2105,7 @@ static void render_engine0_mt_prepass(const Gpu2dFrameInput *in) {
     if (whole) {
         uint64_t t0 = host_plat_time_ns();
         int vm = vram_mark(&sEngine[1], bSnap ? (const u8 (*)[REG_SIZE])s2dRegSnapB : (const u8 (*)[REG_SIZE])s2dRegSnap,
-                           sBDirty);
+                           sBDirty, sBMode == 3 ? 4u : 0u);   // (the sky never draws BG2: the title's logo)
         if (vm)
             memset(sBDirty, 1, sizeof sBDirty);
         if (skyBand) sky_bg3_check(&sEngine[1], bAll || vm);

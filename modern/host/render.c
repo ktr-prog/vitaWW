@@ -143,7 +143,7 @@ void render_init(void) {
 #if HOST_VITA
         int async = 1;
 #else
-        int async = 0;
+        int async = getenv("ACWW_GX_ASYNC") && atoi(getenv("ACWW_GX_ASYNC"));   // (host check of the Vita's pipelined commit)
 #endif
         gpu3d_mt_enable(on, async);
     }
@@ -1001,6 +1001,13 @@ static void render_frame_mt(void) {
                 (unsigned long long)(sRender2dNs / 60000), (unsigned long long)(sRender3dNs / 60000),
                 (unsigned long long)(__atomic_exchange_n(&sWorkerNs, 0, __ATOMIC_RELAXED) / 60000),
                 sRenderSkipped, gpu3d_mt_skipped());
+        {
+            extern unsigned gG3CommitLag[4];
+            if (gG3CommitLag[0] + gG3CommitLag[1] + gG3CommitLag[2] + gG3CommitLag[3])
+                fprintf(stderr, "render: 3d frame drawn vs the game's latest: same %u, 1 behind %u, 2+ behind %u, none new %u\n",
+                        gG3CommitLag[0], gG3CommitLag[1], gG3CommitLag[2], gG3CommitLag[3]);
+            memset(gG3CommitLag, 0, sizeof gG3CommitLag);
+        }
         {   // the Vita's CPU-drawn sub-screen picture (title logo, boot screens, menus): redrawn only on change
             extern unsigned gSubFrames, gSubDraws;
             extern unsigned long long gSubCheckNs;
