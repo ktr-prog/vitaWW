@@ -895,6 +895,16 @@ static void submit_polygon_fast(void) {
     sPolyOutcome = 0;
     sPolyNOut = 0;
     if (facing ? !(attr & 0x80) : !(attr & 0x40)) { sStripValid = 0; sPolyOutcome = 1; return; }
+    {   // Entirely outside one clip plane: nothing of it is drawn (the DS's clip leaves no polygon; GL would clip it
+        // all away) - not stored, as the DS stores none. (The top plane only without the taller 3D picture.)
+        unsigned out = sTall ? 0x1f : 0x3f;
+        for (int i = 0; i < nv && out; i++) {
+            const s32 x = v[i]->pos[0], y = v[i]->pos[1], z = v[i]->pos[2], w = v[i]->pos[3];
+            out &= (unsigned)(x > w) | (unsigned)(x < -w) << 1 | (unsigned)(y < -w) << 2 | (unsigned)(z > w) << 3 |
+                   (unsigned)(z < -w) << 4 | (unsigned)(y > w) << 5;
+        }
+        if (out) { sStripValid = 0; sPolyOutcome = 2; return; }
+    }
     sPolyNOut = nv;
     sPolyClipped = 0;
 
