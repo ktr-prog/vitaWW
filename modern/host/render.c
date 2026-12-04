@@ -715,7 +715,8 @@ static void render_worker_phase(void) {
         extern void vita_gl_present_gc(const Gpu2dGc *, unsigned, const uint32_t *);
         extern unsigned vita_gl3d_frame_tex(void);
         static int gcTried;
-        if (!gcTried) { gcTried = 1; if (sGpu3d && vita_gl_gc_init()) gpu2d_set_gpu_compose(1); }
+        // (the GPU compose takes the GPU 3D's picture: with ACWW_GL3D=0 the CPU-composed canvas, with the software 3D)
+        if (!gcTried) { gcTried = 1; if (sGpu3d && !env_is("ACWW_GL3D", "0") && vita_gl_gc_init()) gpu2d_set_gpu_compose(1); }
         const Gpu2dGc *gc = gpu2d_gc_frame();
         if (gc) {   // composed on the GPU: the 2D layers + this frame's 3D colour buffer
             static uint32_t ovl[256 * 16];
