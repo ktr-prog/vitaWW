@@ -342,16 +342,23 @@ unsigned vita_gl3d_frame_tex(void) { return sReady && sPrevDraw >= 0 ? sColorTex
 // The town draws in the DS's W-buffer mode: the depth test compares w, the distance, and the DS never looks at clip
 // z. Clip z is not exact either: each vertex's z = 1.00195 w - 492 comes out of the DS's fixed-point matrices with its
 // own rounding (+-6 here), and as z / w that error is 1.2 percent of the distance - more than the gap between a
-// shadow or a laid design and the ground, a fruit and the leaves, a trunk and the ground; which of the two showed
-// changed with each camera step (the flicker). So in the W-buffer mode the GL depth is made from w alone:
-// clip z = A w - B (z / w = A - B / w, exact in GL's screen-space interpolation, the same order as w), A and B each
-// frame from the frame's nearest and furthest w, spread over the depth range. The Z-buffer mode keeps the DS's z,
-// its range spread each frame (z' = k (z - w) + w, k = 2 / (1 - q), q the nearest vertex's z / w).
-static float sDk = 1.0f, sWA, sWB;
-static int sWdepth;   // this frame: depth from w
-static inline float gl_depth(float z, float w) { return sWdepth ? sWA * w - sWB : sDk * (z - w) + w; }
+// shadow or a laid design and the ground, a fruit and the leaves, a trunk and the ground (the flicker). So in the
+// W-buffer mode the GL depth is made from w alone, reversed: clip z = L, the same for every vertex, so z / w = L / w -
+// exact in GL's screen-space interpolation (1 / w is linear on the screen), 1 at the nearest w (L) and smaller further
+// away: nearer is greater (the tests GREATER / GEQUAL, cleared to 0). The depth range is -1..1 (the viewport's z
+// offset 0, scale 1): the depth buffer holds L / w itself, a float with the same relative precision at every distance
+// (~1e-7 of w). (The first version, z / w = A - B / w over -1..1, kept the viewport's + 0.5: near 1 a float has only
+// absolute precision, and close layers - a face's eyes and mouth, a building's parts - a few w apart at the player's
+// distance were a few float steps apart: they wiggled as the camera moved.)
+// The Z-buffer mode keeps the DS's z, its range spread each frame (z' = k (z - w) + w, k = 2 / (1 - q), q the
+// nearest vertex's z / w), with LESS and the usual range.
+static float sDk = 1.0f, sWL;
+static int sWdepth;   // this frame: depth from w (reversed)
+static inline float gl_depth(float z, float w) { (void)w; return sWdepth ? sWL : sDk * (z - w) + w; }
+#define DEPTH_LESS (sWdepth ? GL_GREATER : GL_LESS)
+#define DEPTH_LEQUAL (sWdepth ? GL_GEQUAL : GL_LEQUAL)
 static void depth_spread(const G3RenderState *r) {
-    float q = 1.0f, wlo = 3.0e38f, whi = 0.0f;
+    float q = 1.0f, wlo = 3.0e38f;
     int behind = 0;
     for (int k = 0; k < r->npoly && !behind; k++) {
         const G3Polygon *p = r->poly[k];
@@ -361,21 +368,19 @@ static void depth_spread(const G3RenderState *r) {
             const float f = (float)pos[2] / (float)pos[3], w = (float)pos[3];
             if (f < q) q = f;
             if (w < wlo) wlo = w;
-            if (w > whi) whi = w;
         }
     }
     sWdepth = 0;
-    if (behind) { sDk = 1.0f; return; }
-    if (r->wbuffer && whi > 0.0f) {
-        // the range a little wider than the frame's (decals pulled up to 0x200 of w nearer, rounding at the ends)
-        float lo = wlo * 0.5f, hi = whi * 1.25f + 1024.0f;
-        if (lo < 1.0f) lo = 1.0f;
-        sWB = 2.0f / (1.0f / lo - 1.0f / hi);
-        sWA = 1.0f + sWB / hi;
+    sDk = 1.0f;
+    if (behind) return;
+    if (r->wbuffer && r->npoly) {
+        // L: half the nearest w (the decals are pulled up to half their w nearer: still at most 1)
+        sWL = wlo * 0.5f;
+        if (sWL < 1.0f) sWL = 1.0f;
         sWdepth = 1;
         return;
     }
-    if (q >= 0.999f) { sDk = 1.0f; return; }
+    if (q >= 0.999f) return;
     q -= (1.0f - q) * 0.25f;   // (room for the decals' forward step)
     if (q < -1.0f) q = -1.0f;
     sDk = 2.0f / (1.0f - q);
@@ -401,7 +406,7 @@ static void decal_depth(const G3Polygon *p, const G3RenderState *r, float *zOut)
         for (int i = 0; i < n; i++) {
             float m = 512.0f;
             if (m > w[i] * 0.5f) m = w[i] * 0.5f;
-            zOut[i] = w[i] * (sWA - sWB / (w[i] - m));
+            zOut[i] = sWL * w[i] / (w[i] - m);
         }
         return;
     }
@@ -502,7 +507,7 @@ static void fog_pass(const G3RenderState *r, const int *list, int n, const GLuin
         }
         for (int kind = 0; kind < 2; kind++) {   // 0 opaque, 1 translucent
             if (kind == 0) { glDisable(GL_TEXTURE_2D); glDisable(GL_ALPHA_TEST); glDepthFunc(GL_EQUAL); }
-            else { glEnable(GL_TEXTURE_2D); glEnable(GL_ALPHA_TEST); glDepthFunc(GL_LEQUAL); }
+            else { glEnable(GL_TEXTURE_2D); glEnable(GL_ALPHA_TEST); glDepthFunc(DEPTH_LEQUAL); }
             int bn = 0, bi = 0;
             GLuint cur = 0;
             for (int li = 0; li <= n; li++) {
@@ -548,7 +553,7 @@ static void fog_pass(const G3RenderState *r, const int *list, int n, const GLuin
         }
     }
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthFunc(GL_LESS);
+    glDepthFunc(DEPTH_LESS);
     glDisable(GL_BLEND);
     glDisable(GL_ALPHA_TEST);
 }
@@ -680,7 +685,9 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         }
         glClearColor(rgb[0] / 31.0f, rgb[1] / 31.0f, rgb[2] / 31.0f, ca / 31.0f);
     }
-    glClearDepthf(1.0f);
+    depth_spread(r);   // (before the clear: the W-buffer mode's reversed depth clears to 0)
+    glClearDepthf(sWdepth ? 0.0f : 1.0f);
+    glDepthRangef(sWdepth ? -1.0f : 0.0f, 1.0f);   // (W-buffer: the depth buffer holds z / w itself - above)
     glClearStencil(0xff);   // (no translucent pixel yet: no polygon ID - IDs are 0..63)
     glStencilMask(0xff);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -690,7 +697,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
     // Less, as the DS's own test (GBATEK: "less", or "equal" for the decals below): of two polygons at the same depth
     // the first drawn stays - LEQUAL let the later one win, and where float rounding made coplanar depths differ by a
     // hair, which one won changed from frame to frame (fruit on the trees, seaweed, flicker).
-    glDepthFunc(GL_LESS);
+    glDepthFunc(DEPTH_LESS);
     // Discard transparent texels so the background shows through, matching the software rasterizer (which does
     // "if (!al) return"): alpha 0 is dropped always, and with DS alpha-test (dispcnt bit 2) anything <= alphaRef.
     // Without this, transparent parts of textured quads (billboards, foliage) fill with the opaque clear colour.
@@ -752,7 +759,6 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
         if (sPolyGrp[k] >= 0 && !r->poly[k]->translucent && (r->poly[k]->attr & 0x4000)) sOrder[nOrd++] = k;
     for (int k = 0; k < r->npoly; k++)
         if (sPolyGrp[k] >= 0 && r->poly[k]->translucent) sOrder[nOrd++] = k;
-    depth_spread(r);
     // Resolve every texture before drawing anything. A cache miss or refresh uploads a texture, which rebinds
     // GL_TEXTURE_2D; doing that inside the draw loop made the batch still pending for the previous texture draw
     // with the newly uploaded one (wrong textures for a frame whenever a texture was uploaded).

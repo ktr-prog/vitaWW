@@ -1623,6 +1623,50 @@ static u32 trk_end(Trk *t) {
     t->chg = 0;
     return t->gen;
 }
+// The title logo is engine B's BG2, a text BG there: what it draws is its map and the tiles the map points to (and,
+// in 256 colours with extended palettes on, those palettes) - the map, each tile once in the order the map first
+// uses it, the palettes. Checking that instead of all 128 KB of engine B's BG VRAM and its 32 KB of extended
+// palettes every frame (~1.1 ms of the game thread on the Vita, every title frame) is the same decision for BG2: any
+// byte it reads that changed, or a different set of tiles, is a change.
+static int logo_text_bg2(const Engine *e1) {
+    const u32 mode = reg32(e1, REG_DISPCNT) & 7;
+    return mode <= 1 || mode == 3;
+}
+static void bg2_text_track(Trk *t, const Engine *e1) {
+    const u16 cnt = reg16(e1, 0x0c);
+    const u32 dc = reg32(e1, REG_DISPCNT);
+    static const u8 kBlocks[4] = {1, 2, 2, 4};
+    const u32 base = (u32)(cnt >> 8 & 31) * 0x800 + (e1->num == 0 ? (dc >> 27 & 7) * 0x10000 : 0);   // (gpu2d_bg.c map_base)
+    const u32 cb = (u32)(cnt >> 2 & 15) * 0x4000 + (e1->num == 0 ? (dc >> 24 & 7) * 0x10000 : 0);   // (char_base)
+    const u32 tb = (cnt & 0x80) ? 64 : 32, nb = kBlocks[cnt >> 14];
+    trk_u32(t, cnt);
+    static u8 seen[1024];
+    memset(seen, 0, sizeof seen);
+    for (u32 b = 0; b < nb; b++) {
+        const u32 a = (base + b * 0x800) & e1->bgMask;
+        const u8 *mp = e1->bgGran[a >> 14];
+        trk_u32(t, mp != NULL);
+        if (!mp) continue;
+        mp += a & 0x3fff;   // (2 KB blocks, 2 KB aligned: never across a 16 KB granule)
+        trk_add(t, mp, 0x800);
+        for (u32 i = 0; i < 0x800; i += 2) {
+            const u32 tile = (u32)(mp[i] | mp[i + 1] << 8) & 0x3ff;
+            if (seen[tile]) continue;
+            seen[tile] = 1;
+            const u32 ta = (cb + tile * tb) & e1->bgMask;
+            const u8 *tp = e1->bgGran[ta >> 14];
+            trk_u32(t, tile << 1 | (tp != NULL));
+            if (tp) trk_add(t, tp + (ta & 0x3fff), tb);   // (32 / 64-byte tiles, aligned: within one granule)
+        }
+    }
+    const int ext = (cnt & 0x80) && (dc & 0x40000000u);
+    trk_u32(t, (u32)ext);
+    if (ext)
+        for (int i = 0; i < 4; i++) {
+            trk_u32(t, e1->bgExtPal[i] != NULL);
+            if (e1->bgExtPal[i]) trk_add(t, e1->bgExtPal[i], 0x2000);
+        }
+}
 static u32 sub_state_hash(const Engine *e1, int mirror) {
     static Trk sTrk[2];
     Trk *t = &sTrk[mirror != 0];
@@ -1636,15 +1680,18 @@ static u32 sub_state_hash(const Engine *e1, int mirror) {
         for (int i = 0; i < 16; i++)
             if (pm >> i & 1) trk_add(t, e1->palette + i * 32, 32);
     }
-    for (int i = 0; i < 8; i++) {   // engine B: 128 KB of BG VRAM (and of OBJ VRAM), 16 KB granules, each once
-        int seen = 0;
-        for (int j = 0; j < i; j++) seen |= e1->bgGran[j] == e1->bgGran[i];
-        trk_u32(t, e1->bgGran[i] != NULL);   // (contents, not where the snapshot copy happens to be)
-        if (e1->bgGran[i] && !seen) trk_add(t, e1->bgGran[i], 0x4000);
-    }
-    for (int i = 0; i < 4; i++) {
-        trk_u32(t, e1->bgExtPal[i] != NULL);
-        if (e1->bgExtPal[i]) trk_add(t, e1->bgExtPal[i], 0x2000);
+    if (!mirror && logo_text_bg2(e1)) bg2_text_track(t, e1);   // (the logo: only what BG2 reads)
+    else {
+        for (int i = 0; i < 8; i++) {   // engine B: 128 KB of BG VRAM (and of OBJ VRAM), 16 KB granules, each once
+            int seen = 0;
+            for (int j = 0; j < i; j++) seen |= e1->bgGran[j] == e1->bgGran[i];
+            trk_u32(t, e1->bgGran[i] != NULL);   // (contents, not where the snapshot copy happens to be)
+            if (e1->bgGran[i] && !seen) trk_add(t, e1->bgGran[i], 0x4000);
+        }
+        for (int i = 0; i < 4; i++) {
+            trk_u32(t, e1->bgExtPal[i] != NULL);
+            if (e1->bgExtPal[i]) trk_add(t, e1->bgExtPal[i], 0x2000);
+        }
     }
     if (mirror) {
         trk_add(t, e1->oam, 0x400);
