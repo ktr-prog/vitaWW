@@ -3,7 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #if HOST_VITA
-#define HOST_VITA_AUDIO 0
+#define HOST_VITA_AUDIO 1
 #else
 #define HOST_VITA_AUDIO 0
 #endif
