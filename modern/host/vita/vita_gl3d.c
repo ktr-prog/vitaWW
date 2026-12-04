@@ -338,30 +338,44 @@ void *g3w_picture(void) { return 0; }
 unsigned vita_gl3d_frame_tex(void) { return sReady && sPrevDraw >= 0 ? sColorTex[sPrevDraw] : 0; }   // readback path only (out buffer), no shared picture
 
 #define BATCH_V 0xC000  // vertices per draw: vitaGL's glDrawArrays index limit (MAX_IDX_NUMBER)
-// --- depth spread --------------------------------------------------------------------------------------------
-// The DS's projection puts the whole town between z / w = 0.986 and 0.998 (its near plane is 0.06 units from the
-// camera): in the GL depth buffer that is one percent of the range, and the Vita's GPU then cannot tell apart surfaces
-// a little apart - a decal and the ground under it, a fruit and the leaves behind it - and which one shows changed
-// with the camera distance (flicker). Each frame the depths are spread over the whole range instead: z / w from the
-// nearest vertex's value q (a little nearer still, for the decals pulled forward) to 1 becomes -1 to 1, a linear
-// map of clip z (z' = k (z - w) + w, k = 2 / (1 - q)): the same order of depths, the far plane where it was, and no
-// vertex of the frame in front of the new near plane. A frame with a vertex at or behind the DS's near plane keeps
-// the DS's own depths (k = 1).
-static float sDk = 1.0f;
-static inline float gl_depth(float z, float w) { return sDk * (z - w) + w; }
+// --- depth ------------------------------------------------------------------------------------------------------
+// The town draws in the DS's W-buffer mode: the depth test compares w, the distance, and the DS never looks at clip
+// z. Clip z is not exact either: each vertex's z = 1.00195 w - 492 comes out of the DS's fixed-point matrices with its
+// own rounding (+-6 here), and as z / w that error is 1.2 percent of the distance - more than the gap between a
+// shadow or a laid design and the ground, a fruit and the leaves, a trunk and the ground; which of the two showed
+// changed with each camera step (the flicker). So in the W-buffer mode the GL depth is made from w alone:
+// clip z = A w - B (z / w = A - B / w, exact in GL's screen-space interpolation, the same order as w), A and B each
+// frame from the frame's nearest and furthest w, spread over the depth range. The Z-buffer mode keeps the DS's z,
+// its range spread each frame (z' = k (z - w) + w, k = 2 / (1 - q), q the nearest vertex's z / w).
+static float sDk = 1.0f, sWA, sWB;
+static int sWdepth;   // this frame: depth from w
+static inline float gl_depth(float z, float w) { return sWdepth ? sWA * w - sWB : sDk * (z - w) + w; }
 static void depth_spread(const G3RenderState *r) {
-    float q = 1.0f;
+    float q = 1.0f, wlo = 3.0e38f, whi = 0.0f;
     int behind = 0;
     for (int k = 0; k < r->npoly && !behind; k++) {
         const G3Polygon *p = r->poly[k];
         for (int i = 0; i < p->nv; i++) {
             const s32 *pos = p->hv[0] ? p->hv[i]->pos : p->v[i]->pos;
             if (pos[3] <= 0 || pos[2] < -pos[3]) { behind = 1; break; }
-            const float f = (float)pos[2] / (float)pos[3];
+            const float f = (float)pos[2] / (float)pos[3], w = (float)pos[3];
             if (f < q) q = f;
+            if (w < wlo) wlo = w;
+            if (w > whi) whi = w;
         }
     }
-    if (behind || q >= 0.999f) { sDk = 1.0f; return; }
+    sWdepth = 0;
+    if (behind) { sDk = 1.0f; return; }
+    if (r->wbuffer && whi > 0.0f) {
+        // the range a little wider than the frame's (decals pulled up to 0x200 of w nearer, rounding at the ends)
+        float lo = wlo * 0.5f, hi = whi * 1.25f + 1024.0f;
+        if (lo < 1.0f) lo = 1.0f;
+        sWB = 2.0f / (1.0f / lo - 1.0f / hi);
+        sWA = 1.0f + sWB / hi;
+        sWdepth = 1;
+        return;
+    }
+    if (q >= 0.999f) { sDk = 1.0f; return; }
     q -= (1.0f - q) * 0.25f;   // (room for the decals' forward step)
     if (q < -1.0f) q = -1.0f;
     sDk = 2.0f / (1.0f - q);
@@ -383,15 +397,23 @@ static void decal_depth(const G3Polygon *p, const G3RenderState *r, float *zOut)
     }
     int lo = 0, hi = 0;
     for (int i = 1; i < n && i < 8; i++) { if (w[i] < w[lo]) lo = i; if (w[i] > w[hi]) hi = i; }
+    if (sWdepth) {   // (depth from w: the depth 0x200 of w nearer, z = w (A - B / (w - m)))
+        for (int i = 0; i < n; i++) {
+            float m = 512.0f;
+            if (m > w[i] * 0.5f) m = w[i] * 0.5f;
+            zOut[i] = w[i] * (sWA - sWB / (w[i] - m));
+        }
+        return;
+    }
     if (!r->wbuffer || w[hi] - w[lo] < 64.0f) {   // (Z-buffer, or no spread to tell b: a small fixed step, as before)
-        for (int i = 0; i < n; i++) zOut[i] = z[i] - 1e-4f * w[i];
+        for (int i = 0; i < n; i++) zOut[i] = gl_depth(z[i] - 1e-4f * w[i], w[i]);
         return;
     }
     const float a = (z[hi] - z[lo]) / (w[hi] - w[lo]), b = z[lo] - a * w[lo];
     for (int i = 0; i < n; i++) {
         float m = 512.0f;
         if (m > w[i] * 0.5f) m = w[i] * 0.5f;
-        zOut[i] = w[i] > 0.0f ? z[i] + b * m / (w[i] - m) : z[i];
+        zOut[i] = gl_depth(w[i] > 0.0f ? z[i] + b * m / (w[i] - m) : z[i], w[i]);
     }
 }
 // --- fog -------------------------------------------------------------------------------------------------------
@@ -511,7 +533,7 @@ static void fog_pass(const G3RenderState *r, const int *list, int n, const GLuin
                     // the same position as the drawing above (the decals' pull included)
                     const int o = bn + i;
                     bPos[o][0] = (float)pos[0]; bPos[o][1] = (float)pos[1];
-                    bPos[o][2] = gl_depth((p->attr & 0x4000) ? zd[i] : (float)pos[2], (float)pos[3]);
+                    bPos[o][2] = (p->attr & 0x4000) ? zd[i] : gl_depth((float)pos[2], (float)pos[3]);
                     bPos[o][3] = (float)pos[3];
                     bCol8[o][0] = frgb[0]; bCol8[o][1] = frgb[1]; bCol8[o][2] = frgb[2];
                     bCol8[o][3] = (u8)(pass ? (fa * (u32)d * 255 + 31 * 64) / (31 * 128) : ((u32)d * 255 + 64) / 128);
@@ -809,7 +831,7 @@ void g3w_render(const G3RenderState *r, const u8 *img, const u8 *pal, u32 *out) 
             // DS clip-space position (pos[]=NDC*w); GL does the divide/viewport/depth and clips the frustum.
             // v->color is the 9-bit interpolation value, so >>3 to the displayed 6-bit channel.
             const int o = bn + i;
-            bPos[o][0] = (float)v->pos[0]; bPos[o][1] = (float)v->pos[1]; bPos[o][2] = gl_depth((p->attr & 0x4000) ? zd[i] : (float)v->pos[2], (float)v->pos[3]);
+            bPos[o][0] = (float)v->pos[0]; bPos[o][1] = (float)v->pos[1]; bPos[o][2] = (p->attr & 0x4000) ? zd[i] : gl_depth((float)v->pos[2], (float)v->pos[3]);
             bPos[o][3] = (float)v->pos[3];
             bCol8[o][0] = sCol8[(v->color[0] >> 3) & 63]; bCol8[o][1] = sCol8[(v->color[1] >> 3) & 63];
             bCol8[o][2] = sCol8[(v->color[2] >> 3) & 63]; bCol8[o][3] = fogA ? fog_alpha(r, v->pos, a8, fogFa) : a8;
