@@ -114,6 +114,12 @@ void render_init(void) {
         else fprintf(stderr, "render: Vita GPU 3D unavailable; software rasterizer\n");
     }
 #endif
+#if defined(HOST_GLTEST) && !HOST_VITA
+    // host test of the Vita GPU 3D renderer on desktop GL (ACWW_GLTEST=1; the canvas shows its 3D)
+    if (getenv("ACWW_GLTEST") && sOwn3d && !sCompare && !sGpuDisplay) {
+        if (gpu3d_use_wgpu(0, 0, 1, 1)) fprintf(stderr, "render: GL 3D test renderer active\n");
+    }
+#endif
     if (getenv("ACWW_RENDER_COMPARE_MAX")) sCompareMax = strtol(getenv("ACWW_RENDER_COMPARE_MAX"), 0, 10);
     if (getenv("ACWW_RENDER_SELFTEST") || getenv("ACWW_RENDER_SELFTEST3D")) sCompare = sCompare ? sCompare : 1;
     sGpu2d = sOwn || sCompare;
