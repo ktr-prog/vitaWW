@@ -2268,7 +2268,7 @@ uint32_t gpu3d_read32(uint32_t addr) {
 // Pipelined commit support (render.c): which geometry frame (1-based count of SWAP_BUFFERS) the last commit
 // swapped in (0: none), how many SWAP_BUFFERS the game has issued, and re-binding the texture banks + VRAMCNT
 // of the VRAM snapshot that belongs to that geometry frame.
-static unsigned sCommitSwapped;
+static unsigned sCommitSwapped, sDeferTag;
 unsigned gpu3d_commit_swapped(void) { return sCommitSwapped; }
 unsigned gpu3d_swaps_issued(void) { return sMtSwapsQueued; }
 unsigned gG3CommitLag[4];   // (render.c log) pipelined commits: drawn frame 0 / 1 / 2 behind, none new
@@ -2304,36 +2304,31 @@ void gpu3d_commit(const uint8_t *const bank[9]) {
         if (!sMtAsync) mt_sync_r(2);
         sCommitSwapped = 0;
         if (sMtAsync) {
-            // The frame the game just finished, every time: when the worker is still building it, wait for it. Taking
-            // whatever was finished made the drawn 3D alternate between that frame and the one before (and now and
-            // then repeat one, then skip one) - 60 fps, but the 3D moved unevenly, a judder against the 2D (the sky,
-            // the HUD) while the camera moved. (The wait is the worker's tail of the frame; "commit" in the log.)
-            {
-                unsigned newest = 0;
-                for (int b = 0; b < 2; b++)
-                    if (__atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT && sBankTag[b] > newest) newest = sBankTag[b];
-                if (newest != sMtSwapsQueued && sMtSwapsQueued != sMtSwapsDone) mt_sync_r(2);
-            }
-            // Take the newest finished frame (an older unpicked one is dropped and its bank freed).
+            // The frame the game just finished, every time. Taking whatever was finished made the drawn 3D alternate
+            // between that frame and the one before (and now and then repeat one, then skip one) - 60 fps, but the 3D
+            // moved unevenly against the 2D (the sky, the HUD) while the camera moved. When the worker is still
+            // finishing it, the render thread waits for it (gpu3d_render_committed), not the game thread: the game
+            // thread goes on with the next frame (waiting here cost it 1-1.5 ms a frame on the Vita where the game
+            // is busiest - walking in town).
+            const unsigned want = sMtSwapsQueued;
+            if (want == sMtSwapsDone) { gG3CommitLag[3]++; return; }   // (no new frame: nothing to draw)
             int pick = -1;
             for (int b = 0; b < 2; b++)
-                if (__atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT && (pick < 0 || sBankTag[b] > sBankTag[pick])) pick = b;
-            {   // (the log) how far the drawn geometry frame is behind the one the game just finished
-                unsigned lag = pick < 0 ? 3 : sMtSwapsQueued - sBankTag[pick];
-                gG3CommitLag[lag > 3 ? 3 : lag]++;
-            }
-            if (pick >= 0) {
-                for (int b = 0; b < 2; b++)
-                    if (b != pick && __atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT) {
+                if (__atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT) {
+                    if (sBankTag[b] == want) pick = b;
+                    else if (sBankTag[b] < want) {   // older, never shown: freed (the worker may need the bank)
                         __atomic_store_n(&sBankSt[b], BANK_FREE, __ATOMIC_RELEASE);
                         sFramesDropped++;
                     }
+                }
+            gG3CommitLag[0]++;
+            sCommitSwapped = want;
+            sMtSwapsDone = want;
+            if (pick >= 0) {
                 gG3RenderP = &sRS[pick];
                 sCommittedBank = pick;
                 __atomic_store_n(&sBankSt[pick], BANK_COMMITTED, __ATOMIC_RELEASE);
-                sCommitSwapped = sBankTag[pick];
-                sMtSwapsDone = sBankTag[pick];
-            }
+            } else sDeferTag = want;   // (still being built: the render thread takes it when it is done)
             return;
         }
         if (__atomic_load_n(&sMtParked, __ATOMIC_ACQUIRE)) {
@@ -2352,13 +2347,31 @@ void gpu3d_commit(const uint8_t *const bank[9]) {
 }
 
 // Rasterize the committed geometry (render thread). Reads gG3Render + the texture banks bound in gpu3d_commit().
+// (render thread) the committed frame, when the commit found it still being built: wait for the worker to finish it
+static void resolve_deferred(void) {
+    if (!sDeferTag) return;
+    for (int s = 0;; s++) {
+        for (int b = 0; b < 2; b++)
+            if (__atomic_load_n(&sBankSt[b], __ATOMIC_ACQUIRE) == BANK_BUILT && sBankTag[b] == sDeferTag) {
+                gG3RenderP = &sRS[b];
+                sCommittedBank = b;
+                __atomic_store_n(&sBankSt[b], BANK_COMMITTED, __ATOMIC_RELEASE);
+                sDeferTag = 0;
+                return;
+            }
+        if (s < 64) sched_yield();
+        else usleep(100);
+    }
+}
 void gpu3d_release_committed(void) {   // (render thread, when it does not draw the committed frame)
+    resolve_deferred();
     if (sCommittedBank >= 0) {
         __atomic_store_n(&sBankSt[sCommittedBank], BANK_FREE, __ATOMIC_RELEASE);
         sCommittedBank = -1;
     }
 }
 void gpu3d_render_committed(void) {
+    resolve_deferred();
     g3_render();
     if (sCommittedBank >= 0) {   // pipelined: drawn - the worker may build into this bank again
         __atomic_store_n(&sBankSt[sCommittedBank], BANK_FREE, __ATOMIC_RELEASE);
